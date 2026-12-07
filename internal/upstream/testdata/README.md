@@ -1,19 +1,26 @@
 # Upstream contract fixtures
 
 Synthetic, credential-free examples based on caozhiyuan/copilot-api release
-`v2.7.38`, commit `1236d73c1e1692d659e590bd99190a8c1d697c38`, inspected on
-2026-10-24:
+`v2.10.10`, commit `1c250febe33319d44e108711941e68670af4b50b`, inspected on
+2026-12-07:
 
-- `src/services/github/get-copilot-usage.ts`
+- `packages/runtime/src/auth/github/get-copilot-usage.ts`
+- `src/routes/usage/route.ts`
 - `src/routes/token-usage/route.ts`
-- `src/lib/token-usage/store.ts`
+- `src/lib/token-usage/period.ts`
+- `src/lib/token-usage/queries.ts`
+- `src/lib/token-usage/retention.ts`
+- `src/lib/auth/request-auth.ts`
+- `src/lib/auth/api-key-policy.ts`
 
 These fixtures verify decoding and field mapping. They are not captured live
 responses and do not establish deployment acceptance. The examples use the
 native `byModel`, `request_count`, nullable AIU, integer cost nanos, and pagination
 fields. Model entries include nullable average TTFT and output speed. Event
-entries include request ID, TTFT, duration, outcome, output speed, and User-Agent.
-The Dashboard currently decodes duration and outcome for display; the other new
+entries include request ID, TTFT, duration, outcome, output speed, User-Agent,
+root session ID, API key metadata (`api_key_id`, `api_key_name`), and the
+`/admin/token-usage/events` `upstream_credential` field.
+The Dashboard currently decodes duration and outcome for display; the other
 fields are ignored. Missing or null timing remains unavailable, rather than zero.
 Unknown upstream fields are ignored; missing account identity or required dataset
 structure is rejected.

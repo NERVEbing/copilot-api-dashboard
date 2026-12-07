@@ -146,6 +146,13 @@ type usageSegment struct {
 	startDate string
 }
 
+type dayWindow struct {
+	startMS     int64
+	endMS       int64
+	snapshotEnd int64
+	hasLaterDay bool
+}
+
 type persistedDay struct {
 	startMS     int64
 	endMS       int64
@@ -191,6 +198,16 @@ func (s *Store) SaveDaily(ctx context.Context, sourceType, name, normalizedURL, 
 		segment, err = createSegment(ctx, tx, accountID, 0, days[0].Date, now)
 		if err != nil {
 			return err
+		}
+	}
+
+	if days[0].Date >= segment.startDate {
+		storedFirst, err := loadDayWindow(ctx, tx, segment.id, days[0].Date)
+		if err != nil {
+			return err
+		}
+		if prunedBoundaryDay(days[0], daily.Range.EndMS, storedFirst) {
+			days = days[1:]
 		}
 	}
 
@@ -388,6 +405,33 @@ func validateDetails(ctx context.Context, tx *sql.Tx, segment *usageSegment, sna
 		}
 	}
 	return nil
+}
+
+func loadDayWindow(ctx context.Context, tx *sql.Tx, segmentID int64, date string) (*dayWindow, error) {
+	var window dayWindow
+	err := tx.QueryRowContext(ctx, `SELECT start_ms, end_ms, snapshot_end_ms,
+		EXISTS(SELECT 1 FROM daily_usage WHERE segment_id = ? AND date > ?)
+		FROM daily_usage WHERE segment_id = ? AND date = ?`,
+		segmentID, date, segmentID, date).Scan(&window.startMS, &window.endMS, &window.snapshotEnd, &window.hasLaterDay)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.New("cannot read persisted usage window")
+	}
+	return &window, nil
+}
+
+// prunedBoundaryDay reports whether the earliest day in a lifetime snapshot has
+// been truncated at the start by upstream retention pruning, either overlapping
+// the stored interval or continuing to advance past a boundary day that already
+// has later days persisted in the same segment.
+func prunedBoundaryDay(day upstream.Day, snapshotEnd int64, stored *dayWindow) bool {
+	return stored != nil &&
+		snapshotEnd >= stored.snapshotEnd &&
+		day.EndMS < snapshotEnd &&
+		day.StartMS > stored.startMS &&
+		(day.StartMS < stored.endMS || stored.hasLaterDay)
 }
 
 func loadMutableDays(ctx context.Context, tx *sql.Tx, segmentID int64) (map[string]*persistedDay, error) {

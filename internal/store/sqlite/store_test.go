@@ -465,3 +465,181 @@ func TestSourceIdentityRejectsAmbiguousMatches(t *testing.T) {
 		t.Fatalf("ambiguous source changed database: sources=%d accounts=%d", sources, accounts)
 	}
 }
+
+func TestSaveDailyPreservesRetentionPrunedClosedBoundaryDay(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "dashboard.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	day1Start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.Local)
+	day2Start := day1Start.AddDate(0, 0, 1)
+	day3Start := day2Start.AddDate(0, 0, 1)
+	day4Start := day3Start.AddDate(0, 0, 1)
+
+	initial := testDaily(day3Start.Add(12*time.Hour).UnixMilli(),
+		testDay("2026-10-01", day1Start, 100, 10, "model-a"),
+		testDay("2026-10-02", day2Start, 500, 50, "model-a"),
+		testDay("2026-10-03", day3Start, 200, 20, "model-a"),
+	)
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", initial); err != nil {
+		t.Fatal(err)
+	}
+
+	prunedDay2 := testDay("2026-10-02", day2Start.Add(14*time.Hour), 300, 30, "model-pruned")
+	prunedDay2.EndMS = day3Start.UnixMilli()
+	afterPrune := testDaily(day4Start.Add(12*time.Hour).UnixMilli(),
+		prunedDay2,
+		testDay("2026-10-03", day3Start, 250, 25, "model-a"),
+		testDay("2026-10-04", day4Start, 400, 40, "model-b"),
+	)
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", afterPrune); err != nil {
+		t.Fatal(err)
+	}
+
+	// A snapshot containing only a pruned closed boundary day also leaves stored history intact.
+	onlyPrunedDay2 := testDay("2026-10-02", day2Start.Add(18*time.Hour), 50, 5, "model-tail")
+	onlyPrunedDay2.EndMS = day3Start.UnixMilli()
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice",
+		testDaily(day4Start.Add(13*time.Hour).UnixMilli(), onlyPrunedDay2)); err != nil {
+		t.Fatal(err)
+	}
+
+	days, found, err := store.LoadDaily(ctx, "account-a", "http://account-a:4141", "Alice", "lifetime", day4Start.Add(14*time.Hour))
+	if err != nil || !found || len(days) != 4 {
+		t.Fatalf("load after retention prune: found=%v days=%+v err=%v", found, days, err)
+	}
+	if days[0].Date != "2026-10-01" || days[0].Totals.Tokens != 100 ||
+		days[1].Date != "2026-10-02" || days[1].StartMS != day2Start.UnixMilli() || days[1].EndMS != day3Start.UnixMilli() ||
+		days[1].Totals.Tokens != 500 || len(days[1].Totals.Costs) != 1 || days[1].Totals.Costs[0].Nanos != 50 ||
+		len(days[1].Models) != 1 || days[1].Models[0].Model != "model-a" || days[1].Models[0].Tokens != 500 ||
+		days[2].Date != "2026-10-03" || days[2].Totals.Tokens != 250 ||
+		days[3].Date != "2026-10-04" || days[3].Totals.Tokens != 400 {
+		t.Fatalf("unexpected persisted days after retention prune: %+v", days)
+	}
+	var segments int
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM usage_segments").Scan(&segments); err != nil || segments != 1 {
+		t.Fatalf("usage segments: count=%d err=%v", segments, err)
+	}
+}
+
+func TestSaveDailyHandlesRetentionPrunedMutableBoundaryDay(t *testing.T) {
+	day1Start := time.Date(2026, 10, 2, 0, 0, 0, 0, time.Local)
+	day2Start := day1Start.AddDate(0, 0, 1)
+
+	for _, tc := range []struct {
+		name           string
+		prunedStart    time.Time
+		prunedTokens   int64
+		prunedModel    string
+		followupStart  time.Time
+		followupTokens int64
+		wantDay1       int64
+		wantDay1End    time.Time
+		wantDay1Cost   int64
+		wantDay1Models int
+		wantSegments   int
+	}{
+		{
+			name:           "overlapping regressed boundary across syncs",
+			prunedStart:    day1Start.Add(10 * time.Hour),
+			prunedTokens:   90,
+			prunedModel:    "model-after",
+			followupStart:  day1Start.Add(14 * time.Hour),
+			followupTokens: 50,
+			wantDay1:       100,
+			wantDay1End:    day1Start.Add(12 * time.Hour),
+			wantDay1Cost:   10,
+			wantDay1Models: 1,
+			wantSegments:   1,
+		},
+		{
+			name:           "overlapping grown boundary across syncs",
+			prunedStart:    day1Start.Add(10 * time.Hour),
+			prunedTokens:   140,
+			prunedModel:    "model-after",
+			followupStart:  day1Start.Add(14 * time.Hour),
+			followupTokens: 60,
+			wantDay1:       100,
+			wantDay1End:    day1Start.Add(12 * time.Hour),
+			wantDay1Cost:   10,
+			wantDay1Models: 1,
+			wantSegments:   1,
+		},
+		{
+			name:           "non-overlapping boundary accumulates then stays stable",
+			prunedStart:    day1Start.Add(14 * time.Hour),
+			prunedTokens:   50,
+			prunedModel:    "model-after",
+			followupStart:  day1Start.Add(18 * time.Hour),
+			followupTokens: 20,
+			wantDay1:       150,
+			wantDay1End:    day2Start,
+			wantDay1Cost:   15,
+			wantDay1Models: 2,
+			wantSegments:   2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, err := Open(filepath.Join(t.TempDir(), "dashboard.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := store.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+
+			storedDay1 := testDay("2026-10-02", day1Start.Add(8*time.Hour), 100, 10, "model-a")
+			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice",
+				testDaily(day1Start.Add(12*time.Hour).UnixMilli(), storedDay1)); err != nil {
+				t.Fatal(err)
+			}
+
+			prunedDay1 := testDay("2026-10-02", tc.prunedStart, tc.prunedTokens, tc.prunedTokens/10, tc.prunedModel)
+			prunedDay1.EndMS = day2Start.UnixMilli()
+			next := testDaily(day2Start.Add(10*time.Hour).UnixMilli(),
+				prunedDay1,
+				testDay("2026-10-03", day2Start, 200, 20, "model-b"),
+			)
+			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", next); err != nil {
+				t.Fatal(err)
+			}
+
+			// Follow-up sync after retention advances further past the originally stored mutable end.
+			followupDay1 := testDay("2026-10-02", tc.followupStart, tc.followupTokens, tc.followupTokens/10, "model-tail")
+			followupDay1.EndMS = day2Start.UnixMilli()
+			followup := testDaily(day2Start.Add(14*time.Hour).UnixMilli(),
+				followupDay1,
+				testDay("2026-10-03", day2Start, 250, 25, "model-b"),
+			)
+			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", followup); err != nil {
+				t.Fatal(err)
+			}
+
+			days, found, err := store.LoadDaily(ctx, "account-a", "http://account-a:4141", "Alice", "lifetime", day2Start.Add(15*time.Hour))
+			if err != nil || !found || len(days) != 2 {
+				t.Fatalf("load after mutable prune: found=%v days=%+v err=%v", found, days, err)
+			}
+			if days[0].Date != "2026-10-02" || days[0].StartMS != day1Start.Add(8*time.Hour).UnixMilli() ||
+				days[0].EndMS != tc.wantDay1End.UnixMilli() || days[0].Totals.Tokens != tc.wantDay1 ||
+				len(days[0].Totals.Costs) != 1 || days[0].Totals.Costs[0].Nanos != tc.wantDay1Cost ||
+				len(days[0].Models) != tc.wantDay1Models || days[0].Models[0].Model != "model-a" ||
+				days[1].Date != "2026-10-03" || days[1].Totals.Tokens != 250 {
+				t.Fatalf("unexpected persisted days: %+v", days)
+			}
+			var segments int
+			if err := store.db.QueryRow("SELECT COUNT(*) FROM usage_segments").Scan(&segments); err != nil || segments != tc.wantSegments {
+				t.Fatalf("usage segments: count=%d want=%d err=%v", segments, tc.wantSegments, err)
+			}
+		})
+	}
+}

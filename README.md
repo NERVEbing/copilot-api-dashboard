@@ -76,7 +76,7 @@ Open <http://127.0.0.1:9000>.
 
 Docker discovery reads `/var/run/docker.sock`, matches `COPILOT_API_DASHBOARD_DOCKER_IMAGE` exactly, and connects to `http://<container-name>:4141`. It reads the API key only from the container's `COPILOT_API_KEY` environment variable. The dashboard must be able to resolve and reach those container names.
 
-If an instance stores its key in a configuration file, or uses a different address, add a YAML endpoint. Copy [`config/endpoints.example.yaml`](config/endpoints.example.yaml) to `config/endpoints.yaml` and edit it. Use either `api_key_env` or `api_key`; omit both for an unauthenticated endpoint. A YAML entry takes precedence over a discovered container with the same name or normalized URL.
+If an instance stores its key in a configuration file, uses a different address, or isolates per-key usage (`auth.isolateApiKeyUsage`), add a YAML endpoint. Copy [`config/endpoints.example.yaml`](config/endpoints.example.yaml) to `config/endpoints.yaml` and edit it. Use either `api_key_env` or `api_key`; omit both for an unauthenticated endpoint. When `auth.isolateApiKeyUsage` is enabled on Copilot API, regular API keys cannot read `/usage` and receive only per-key token usage; point the YAML endpoint at the instance's `/admin` path (for example `http://<host>:4141/admin`) with its `auth.adminApiKey`. A YAML entry takes precedence over a discovered container with the same name or normalized URL, and keeping the container's `name` preserves persisted history.
 
 Unless `COPILOT_API_DASHBOARD_ENDPOINTS_FILE` is set, the dashboard uses `config/endpoints.yaml` from its working directory if present, otherwise `/config/endpoints.yaml`. A missing endpoint file is skipped.
 
@@ -94,7 +94,7 @@ The file is read at startup; restart after editing it. Invalid aliases or an exp
 
 The dashboard keeps an in-memory snapshot of the discovered accounts with their plans and quotas. Without persistence, the snapshot also holds token usage for every period. It takes the snapshot at startup, every `COPILOT_API_DASHBOARD_SYNC_INTERVAL`, and when you click Refresh. Page loads and filter changes are served from the snapshot instead of waiting for every Copilot API instance to query GitHub, so the data can be up to about one interval old. The update time is shown above the usage summary.
 
-Copilot API reports an endpoint's account and its token usage through separate requests, so the dashboard confirms the account after reading usage. A snapshot keeps an endpoint's usage only if the endpoint reports the same account after the reads as it did before them: at the end of the previous snapshot or, if that snapshot has no account for the endpoint, in an extra request before the reads. If the account changed, the endpoint is read once more; if it changes again, its usage is reported as unavailable until the next snapshot. After a switch, the dashboard lists the endpoint's new account. Confirming the account adds about one GitHub round trip to Refresh.
+Copilot API reports an endpoint's active account and its instance-wide token usage through separate requests, so the dashboard confirms the account after reading usage. If a single instance balances requests across multiple Copilot accounts, token usage is still attributed to the active account reported by `/usage`, and non-active accounts on that instance are not listed separately. A snapshot keeps an endpoint's usage only if the endpoint reports the same account after the reads as it did before them: at the end of the previous snapshot or, if that snapshot has no account for the endpoint, in an extra request before the reads. If the account changed, the endpoint is read once more; if it changes again, its usage is reported as unavailable until the next snapshot. After a switch, the dashboard lists the endpoint's new account. Confirming the account adds about one GitHub round trip to Refresh.
 
 Request events are read on each request and returned only if the endpoint still reports the selected account afterwards, which also takes one GitHub round trip. If the endpoint now serves another account, the dashboard takes a new snapshot and reads the events from wherever the account is found.
 
@@ -104,7 +104,7 @@ Changes to the endpoint file or to containers appear in the next snapshot. A fai
 
 By default, token usage comes from the in-memory snapshot (see [Data refresh](#data-refresh)). Set `COPILOT_API_DASHBOARD_PERSISTENCE_ENABLED=true` to keep daily tokens, requests, models, and costs in SQLite instead. For the binary, set `COPILOT_API_DASHBOARD_DATABASE_PATH` to a writable path such as `./data/dashboard.sqlite`. For Docker, mount `/data`. In Compose, uncomment the persistence settings and the data volume mount.
 
-History syncs with each snapshot. After reading an account's usage, the dashboard confirms the account again and does not store the usage if it changed. Dates no longer returned by Copilot API remain stored.
+History syncs with each snapshot. After reading an account's usage, the dashboard confirms the account again and does not store the usage if it changed. Dates dropped or partially truncated at the start of `lifetime` by Copilot API's retention pruning remain stored as previously recorded.
 
 ### Environment variables
 

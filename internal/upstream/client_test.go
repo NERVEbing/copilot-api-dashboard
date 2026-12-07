@@ -26,42 +26,45 @@ func fixture(t *testing.T, name string) []byte {
 
 func TestContractFixtures(t *testing.T) {
 	data := map[string][]byte{"/usage": fixture(t, "usage"), "/token-usage/daily": fixture(t, "daily"), "/token-usage/events": fixture(t, "events")}
-	const basePath = "/copilot/account-a"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" || r.Header.Get("x-api-key") != "test-key" {
-			t.Error("incorrect upstream request")
-		}
-		requestPath := strings.TrimPrefix(r.URL.Path, basePath)
-		if requestPath == r.URL.Path {
-			t.Errorf("missing base path in %s", r.URL.Path)
-		}
-		if requestPath != "/usage" && r.URL.Query().Get("period") != "last_30_days" {
-			t.Error("missing period")
-		}
-		if requestPath == "/token-usage/events" && (r.URL.Query().Get("page") != "2" || r.URL.Query().Get("page_size") != "1") {
-			t.Error("wrong pagination")
-		}
-		_, _ = w.Write(data[requestPath])
-	}))
-	defer srv.Close()
-	c := New(time.Second, 2)
-	defer c.Close()
-	e := discovery.Endpoint{URL: srv.URL + basePath + "/", APIKey: "test-key"}
-	ctx := context.Background()
-	u, err := c.Usage(ctx, e)
-	if err != nil || u.Login != "Account-A" || !*u.Quotas.Chat.Unlimited || *u.Quotas.PremiumInteractions.Remaining != 270 || *u.Quotas.PremiumInteractions.CreditsUsed != 30 {
-		t.Fatalf("usage: %+v %v", u, err)
-	}
-	d, err := c.Daily(ctx, e, "last_30_days")
-	if err != nil || d.Totals.Tokens != 180 || d.Totals.Requests != 2 || d.Totals.NanoAIU != nil || d.Models[0].Model != "model-a" || d.Totals.Costs[0].Nanos != 123 || len(d.Days) != 1 || d.Days[0].Totals.CacheRead != 20 {
-		t.Fatalf("daily: %+v %v", d, err)
-	}
-	p, err := c.Events(ctx, e, "last_30_days", 2, 1)
-	if err != nil || p.Page != 2 || p.Items[0].Cost.Nanos != 123 || p.Items[0].UserID != "Account-A" {
-		t.Fatalf("events: %+v %v", p, err)
-	}
-	if event := p.Items[0]; event.DurationMS == nil || *event.DurationMS != 1234.5 || event.Outcome == nil || *event.Outcome != "completed" {
-		t.Fatalf("event timing: %+v", event)
+	for _, basePath := range []string{"/copilot/account-a", "/admin"} {
+		t.Run(basePath, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.Header.Get("x-api-key") != "test-key" {
+					t.Error("incorrect upstream request")
+				}
+				requestPath := strings.TrimPrefix(r.URL.Path, basePath)
+				if requestPath == r.URL.Path {
+					t.Errorf("missing base path in %s", r.URL.Path)
+				}
+				if requestPath != "/usage" && r.URL.Query().Get("period") != "last_30_days" {
+					t.Error("missing period")
+				}
+				if requestPath == "/token-usage/events" && (r.URL.Query().Get("page") != "2" || r.URL.Query().Get("page_size") != "1") {
+					t.Error("wrong pagination")
+				}
+				_, _ = w.Write(data[requestPath])
+			}))
+			defer srv.Close()
+			c := New(time.Second, 2)
+			defer c.Close()
+			e := discovery.Endpoint{URL: srv.URL + basePath + "/", APIKey: "test-key"}
+			ctx := context.Background()
+			u, err := c.Usage(ctx, e)
+			if err != nil || u.Login != "Account-A" || !*u.Quotas.Chat.Unlimited || *u.Quotas.PremiumInteractions.Remaining != 270 || *u.Quotas.PremiumInteractions.CreditsUsed != 30 {
+				t.Fatalf("usage: %+v %v", u, err)
+			}
+			d, err := c.Daily(ctx, e, "last_30_days")
+			if err != nil || d.Totals.Tokens != 180 || d.Totals.Requests != 2 || d.Totals.NanoAIU != nil || d.Models[0].Model != "model-a" || d.Totals.Costs[0].Nanos != 123 || len(d.Days) != 1 || d.Days[0].Totals.CacheRead != 20 {
+				t.Fatalf("daily: %+v %v", d, err)
+			}
+			p, err := c.Events(ctx, e, "last_30_days", 2, 1)
+			if err != nil || p.Page != 2 || p.Items[0].Cost.Nanos != 123 || p.Items[0].UserID != "Account-A" {
+				t.Fatalf("events: %+v %v", p, err)
+			}
+			if event := p.Items[0]; event.DurationMS == nil || *event.DurationMS != 1234.5 || event.Outcome == nil || *event.Outcome != "completed" {
+				t.Fatalf("event timing: %+v", event)
+			}
+		})
 	}
 }
 
@@ -103,6 +106,8 @@ func TestRequestFailures(t *testing.T) {
 		status           int
 	}{
 		{"non-2xx", "private-response", "HTTP 401", 401},
+		{"isolated api key", `{"error":{"message":"private-response"}}`, "HTTP 403", 403},
+		{"upstream failure", `{"error":"private-response"}`, "HTTP 502", 502},
 		{"redirect", "private-response", "HTTP 302", 302},
 		{"malformed", "{private-response", "invalid upstream JSON", 200},
 		{"trailing JSON", "{} {}", "invalid upstream JSON", 200},
