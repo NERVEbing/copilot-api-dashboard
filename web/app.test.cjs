@@ -12,11 +12,10 @@ function app(baseURI = "http://localhost/", fetchImpl = () => new Promise(() => 
     const listeners = new Map(), attributes = new Map();
     let innerHTML = "", innerHTMLWrites = 0;
     return Object.assign({
-      hidden: true, style: {}, isConnected: true, offsetWidth: 190, offsetHeight: 100, children: [],
-      append(child) { this.children.push(child); },
+      hidden: true, style: {}, isConnected: true, offsetWidth: 210,
       addEventListener(type, listener) { listeners.set(type, listener); },
       dispatch(type, event = {}) {
-        const dispatched = { preventDefault() { this.defaultPrevented = true; }, pointerType: "mouse", clientX: 0, button: 0, ...event };
+        const dispatched = { target: this, preventDefault() { this.defaultPrevented = true; }, pointerType: "mouse", clientX: 0, button: 0, ...event };
         listeners.get(type)?.(dispatched);
         return dispatched;
       },
@@ -34,26 +33,32 @@ function app(baseURI = "http://localhost/", fetchImpl = () => new Promise(() => 
       get innerHTMLWrites() { return innerHTMLWrites; },
     }, properties);
   };
-  const guide = node(), active = node(), tooltip = node();
-  const svg = node({ getBoundingClientRect() { return { left: 0, top: 0, width: 768, height: 220 }; } });
-  const hitArea = node();
+  const cursor = node(), tooltip = node(), hitArea = node();
+  const svg = node({ getBoundingClientRect() { return { left: 0 }; } });
   const plot = node({
     hidden: false,
-    getBoundingClientRect() { return { left: 0, top: 0, width: 768, height: 220 }; },
-    querySelector(selector) { return ({ svg, ".chart-hit-area": hitArea, ".chart-guide": guide, ".chart-active": active, ".chart-tooltip": tooltip })[selector] ?? null; },
+    querySelector(selector) { return ({ svg, ".chart-hit-area": hitArea, ".chart-cursor": cursor, ".chart-tooltip": tooltip })[selector] ?? null; },
     focus() { this.dispatch("focus"); },
   });
+  const radioGroup = (values) => {
+    const elements = values.map((value) => ({ value, checked: false }));
+    return Object.defineProperty(node({ elements }), "value", {
+      get: () => elements.find((input) => input.checked)?.value,
+      set(value) { for (const input of elements) input.checked = input.value === value; },
+    });
+  };
+  elements.set("period", radioGroup([...indexHTML.matchAll(/name="period" value="([^"]+)"/g)].map((match) => match[1])));
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, node({
       innerHTML: "", textContent: "", hidden: false, clientWidth: 800, options: [],
-      classList: { toggle() {} }, querySelector(selector) { return id === "trend" && selector === ".chart-plot" && this.innerHTML.includes('class="chart-plot"') ? plot : null; },
-      replaceChildren(...children) { this.children = children; this.options = children.flatMap((child) => child.tagName === "optgroup" ? child.children : [child]); },
+      querySelector(selector) { return id === "trend" && selector === ".chart-plot" && this.innerHTML.includes('class="chart-plot"') ? plot : null; },
+      replaceChildren(...options) { this.options = options; },
       add(option) { this.options = [...this.options, option]; },
     }));
     return elements.get(id);
   };
-  const tables = new Map(["accounts", "instances", "days", "models"].map((id) => {
-    const buttons = Array.from({ length: 9 }, (_, column) => node({ dataset: { sort: id, column: String(column) } }));
+  const tables = new Map(["accounts", "days", "models"].map((id) => {
+    const buttons = Array.from({ length: 10 }, (_, column) => node({ dataset: { sort: id, column: String(column) } }));
     const table = node({
       scrollLeft: 0,
       contains(target) { return target === this || buttons.includes(target); },
@@ -80,13 +85,14 @@ function app(baseURI = "http://localhost/", fetchImpl = () => new Promise(() => 
     },
   });
   const location = new URL(baseURI);
-  const historyCalls = [];
+  const historyCalls = [], scrolled = [];
   const navigate = (method) => (_state, _title, url) => { historyCalls.push([method, String(url)]); location.href = new URL(url, location.href).href; };
   const windowListeners = new Map();
   const context = vm.createContext({
     document, location,
     history: { pushState: navigate("push"), replaceState: navigate("replace") },
     window: { addEventListener(type, listener) { windowListeners.set(type, listener); } },
+    getSelection: () => browser.selection ?? "", scrollTo({ top }) { scrolled.push(top); },
     ResizeObserver: class { observe() {} },
     Option: class { constructor(text, value) { this.text = text; this.value = value; } },
     AbortController, URL, URLSearchParams, Intl,
@@ -96,8 +102,11 @@ function app(baseURI = "http://localhost/", fetchImpl = () => new Promise(() => 
   });
   vm.runInContext(headScript, context);
   vm.runInContext(readFileSync(`${__dirname}/app.js`, "utf8"), context);
-  return { run: (code) => vm.runInContext(code, context), element, document, accountTable, chart: { plot, svg, hitArea, guide, active, tooltip }, location, historyCalls, popstate: () => windowListeners.get("popstate")() };
+  return { run: (code) => vm.runInContext(code, context), element, document, accountTable, chart: { plot, svg, hitArea, cursor, tooltip }, location, historyCalls, scrolled, popstate: () => windowListeners.get("popstate")() };
 }
+
+const modelNames = (html) => [...html.matchAll(/class="model-name"><i [^>]*><\/i>([^<]+)/g)].map((match) => match[1]);
+const accountNames = (html) => [...html.matchAll(/data-scope-kind="account"[^>]*>([^<]+)/g)].map((match) => match[1]);
 
 test("API URLs follow the document base path", () => {
   const { run } = app("https://example.test/copilot-dashboard/");
@@ -132,27 +141,30 @@ test("compact tokens handle unit boundaries", () => {
   assert.equal(run("tokens(null)"), "—");
   assert.equal(run("number(12345)"), "12,345");
   assert.equal(run("percent(79.746)"), "79.7");
+  assert.equal(run("percent(28)"), "28.0");
+  assert.equal(run("percent(0.04)"), "<0.1");
+  assert.equal(run("percent(0)"), "0.0");
 });
 
 test("money formats amounts and distinguishes subcent from zero", () => {
   const { run } = app();
   const money = (value) => run(`money([{currency:'USD',total_cost_nanos:${value}}])`);
-  assert.ok(money(170124278240).includes("USD 170.12"));
-  assert.equal(money(3250000), '<span class="money">USD 0.00325</span>');
-  assert.equal(money(10000000), '<span class="money">USD 0.01</span>');
-  assert.ok(money(1).includes("USD &lt;0.000001"));
-  assert.equal(money(0), '<span class="money">USD 0.00</span>');
+  assert.equal(money(1170124278240), '<span class="money">$1,170.12</span>');
+  assert.equal(money(3250000), '<span class="money">$0.00325</span>');
+  assert.equal(money(10000000), '<span class="money">$0.01</span>');
+  assert.equal(money(1), '<span class="money">&lt;$0.000001</span>');
+  assert.equal(money(0), '<span class="money">$0.00</span>');
   assert.equal(run("money([])"), "—");
   assert.equal(run("money(null)"), "—");
-  assert.ok(run("money([{currency:'<img>',total_cost_nanos:1}])").includes("&lt;img&gt;"));
+  assert.equal(run("money([{currency:'EUR',total_cost_nanos:2e9},{currency:'<img>',total_cost_nanos:3e9}])"), '<span class="money">€2.00</span><span class="money">&lt;img&gt; 3.00</span>');
 });
 
 test("cache hit rate includes cache creation and distinguishes missing from zero", () => {
   const { run } = app();
   for (const [usage, expected] of [
     [{ input_tokens: 100, cache_read_input_tokens: 20, cache_creation_input_tokens: 10 }, "15.4%"],
-    [{ input_tokens: 0, cache_read_input_tokens: 5, cache_creation_input_tokens: 0 }, "100%"],
-    [{ input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, "0%"],
+    [{ input_tokens: 0, cache_read_input_tokens: 5, cache_creation_input_tokens: 0 }, "100.0%"],
+    [{ input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, "0.0%"],
     [{ input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, "—"],
     [null, "—"], [{}, "—"],
     [{ input_tokens: 10, cache_read_input_tokens: 2 }, "—"],
@@ -165,16 +177,16 @@ test("cache hit rate includes cache creation and distinguishes missing from zero
   assert.equal(run("cacheHitRateText({input_tokens:Number.MAX_VALUE,cache_read_input_tokens:Number.MAX_VALUE,cache_creation_input_tokens:0})"), "—");
 });
 
-test("cache summary uses combined counters for all accounts and selected-account totals", () => {
+test("usage summary shows the same four stats for all accounts and a single account", () => {
   const { run, element } = app();
-  run(`const totals = { input_tokens: 91, cache_read_input_tokens: 19, cache_creation_input_tokens: 0 };
-    renderDashboard({ telemetry: { totals } });`);
-  assert.ok(element("metrics").innerHTML.includes("17.3%"));
-  assert.ok(!element("metrics").innerHTML.includes("50%"));
-  assert.equal((element("metrics").innerHTML.match(/class="metric"/g) ?? []).length, 4);
-  run("state.instance='small';renderDashboard({telemetry:{totals:{input_tokens:1,cache_read_input_tokens:9,cache_creation_input_tokens:0}}})");
-  assert.ok(element("metrics").innerHTML.includes("90%"));
-  assert.equal((element("metrics").innerHTML.match(/class="metric"/g) ?? []).length, 8);
+  const html = () => element("metrics").innerHTML;
+  run("renderDashboard({telemetry:{totals:{total_tokens:113,input_tokens:91,output_tokens:3,cache_read_input_tokens:19,cache_creation_input_tokens:0}}})");
+  assert.ok(html().includes("17.3%"));
+  for (const note of ["Input 91", "Output 3", "Read 19", "Write 0"]) assert.ok(html().includes(`<span>${note}</span>`));
+  assert.equal((html().match(/class="card stat"/g) ?? []).length, 4);
+  run("state.account='small';renderDashboard({telemetry:{totals:{input_tokens:1,cache_read_input_tokens:9,cache_creation_input_tokens:0}}})");
+  assert.ok(html().includes("90.0%"));
+  assert.equal((html().match(/class="card stat"/g) ?? []).length, 4);
 });
 
 test("cache column sorts unrounded rates and keeps missing rates last", () => {
@@ -185,7 +197,7 @@ test("cache column sorts unrounded rates and keeps missing rates last", () => {
     {model:'zeta',input_tokens:9999,cache_read_input_tokens:10,cache_creation_input_tokens:0},
     {model:'zero',input_tokens:10,cache_read_input_tokens:0,cache_creation_input_tokens:0}
   ]; sorts.models={column:5,direction:1};renderModels(cacheModels);`);
-  const names = () => [...element("models").innerHTML.matchAll(/class="text-cell">([^<]+)/g)].map((match) => match[1]);
+  const names = () => modelNames(element("models").innerHTML);
   assert.deepEqual(names(), ["zero", "zeta", "alpha", "missing"]);
   assert.equal((element("models").innerHTML.match(/>0\.1%<\/td>/g) ?? []).length, 2);
   run("sorts.models.direction=-1;renderModels(cacheModels)");
@@ -215,13 +227,9 @@ test("events show HTTP completion outcomes and retain timing through pagination"
   assert.ok(html.includes('<td class="number">1.23 s</td>'));
   assert.ok(html.includes('<td class="number">0 ms</td>'));
   assert.ok(html.includes('<td class="number">13 ms</td>'));
-  assert.ok(html.includes("<td>Completed</td>"));
-  assert.ok(html.includes('<td><span class="outcome outcome-cancelled">Cancelled</span></td>'));
-  assert.ok(html.includes('<td><span class="outcome outcome-error">Error</span></td>'));
-  assert.equal((html.match(/<td>—<\/td><\/tr>/g) ?? []).length, 2);
+  for (const outcome of ['outcome">Completed', 'outcome warning">Cancelled', 'outcome exhausted">Error']) assert.equal(html.split(`<td class="text"><span class="${outcome}</span></td>`).length, 2);
   assert.ok(!html.includes("<img"));
-  assert.ok(!html.includes("<td>Success</td>"));
-  assert.equal(element("events-count").textContent, `45 requests · Times in ${Intl.DateTimeFormat().resolvedOptions().timeZone}`);
+  assert.equal(element("events-note").textContent, "45 requests");
   assert.equal(element("page-label").textContent, "Page 2 of 3");
   assert.equal(element("previous").disabled, false);
   assert.equal(element("next").disabled, false);
@@ -233,7 +241,7 @@ test("numeric sorting uses original values, keeps missing last, and does not mut
     {model:'missing',total_tokens:null}, {model:'lower',total_tokens:1246},
     {model:'higher',total_tokens:1247}, {model:'zero',total_tokens:0}
   ]; renderModels(models);`);
-  const names = () => [...element("models").innerHTML.matchAll(/class="text-cell">([^<]+)/g)].map((match) => match[1]);
+  const names = () => modelNames(element("models").innerHTML);
   assert.deepEqual(names(), ["higher", "lower", "zero", "missing"]);
   run("sorts.models.direction = 1; renderModels(models)");
   assert.deepEqual(names(), ["zero", "lower", "higher", "missing"]);
@@ -250,27 +258,49 @@ test("accounts sort by used values descending by default and display quota usage
     {login:'AbsoluteHigh',quota_snapshots:{premium_interactions:{unlimited:false,credits_used:5000,quota_remaining:800,entitlement:1000}}},
     {login:'PercentHigh',quota_snapshots:{premium_interactions:{unlimited:false,credits_used:90,quota_remaining:10,entitlement:100,percent_remaining:10}}},
     {login:'RemainingLow',quota_snapshots:{premium_interactions:{unlimited:false,has_quota:false,credits_used:1,quota_remaining:1,entitlement:300}}}
-  ]; renderAccounts(accounts);`);
-  const names = () => [...element("accounts").innerHTML.matchAll(/data-scope-kind="account"[^>]*>([^<]+)/g)].map((match) => match[1]);
-  assert.deepEqual(names(), ["Unlimited", "RemainingLow", "AbsoluteHigh", "PercentHigh", "Missing", "ZeroQuota"]);
-  assert.ok(element("accounts").innerHTML.includes(">Premium Usage "));
-  assert.ok(element("accounts").innerHTML.includes(">Premium Total "));
-  assert.doesNotMatch(element("accounts").innerHTML, />Tokens |Proxy Requests |Est\. API Cost /);
-  assert.ok(!element("accounts").innerHTML.includes('scope="colgroup"'));
-  assert.ok(element("accounts").innerHTML.includes('<progress value="90" max="100" aria-label="90% used"></progress><span class="quota-usage-value">90%</span>'));
-  assert.ok(element("accounts").innerHTML.includes('<span class="unlimited">Unlimited</span>'));
-  assert.ok(run("quotaUsage({unlimited:false,entitlement:100,quota_remaining:0,percent_remaining:0})").includes('class="quota-usage exhausted"><progress value="100" max="100" aria-label="100% used"></progress><span class="quota-usage-value">100%</span>'));
+  ]; renderAccounts(accounts, []);`);
+  const html = element("accounts").innerHTML;
+  assert.deepEqual(accountNames(html), ["Unlimited", "RemainingLow", "AbsoluteHigh", "PercentHigh", "Missing", "ZeroQuota"]);
+  assert.ok(html.includes('<progress value="90" max="100" aria-label="90.0% used"></progress><span>90.0%</span>'));
+  assert.ok(html.includes('<td class="number">Unlimited</td><td class="number">26,129</td>'));
+  assert.ok(run("quotaUsage({unlimited:false,entitlement:100,quota_remaining:0,percent_remaining:0})").startsWith('<span class="meter-cell exhausted"><progress value="100"'));
   assert.equal(run("usedPercentValue({unlimited:false,entitlement:0,quota_remaining:0,percent_remaining:0})"), null);
   assert.equal(run("quotaUsage({unlimited:false,entitlement:0,quota_remaining:0,percent_remaining:0})"), "—");
 });
 
-test("d toggles account labels in both tables while preserving sorting, focus, scroll, and requests", () => {
+test("accounts combine quota with the usage of the selected period", () => {
+  const { run, element } = app();
+  run(`state.period = 'last_7_days'; renderAccounts([
+    {login:'busy',copilot_plan:'individual_pro',quota_reset_date:'2026-10-01',totals:{total_tokens:2500000,request_count:1200,input_tokens:10,cache_read_input_tokens:90,cache_creation_input_tokens:0,costs:[{currency:'USD',total_cost_nanos:4200000000}]}},
+    {login:'idle',quota_reset_date:'2026-10-01'}
+  ], []); sorts.accounts = {column:6,direction:-1}; redrawTable('accounts');`);
+  const html = element("accounts").innerHTML;
+  assert.deepEqual(accountNames(html), ["busy", "idle"]);
+  assert.ok(html.includes("Individual Pro"));
+  assert.ok(html.includes('<td class="number">2.5M</td><td class="number">1,200</td><td class="number"><span class="money">$4.20</span></td><td class="number">90.0%</td>'));
+});
+
+test("quota and usage are labeled with the source that reports them", () => {
+  const { run, element } = app();
+  const render = (...resets) => run(`state.period = 'last_7_days'; renderAccounts(${JSON.stringify(resets.map((quota_reset_date, index) => ({ login: `account-${index}`, quota_reset_date })))}, [])`);
+  const groups = () => [...element("accounts").innerHTML.matchAll(/<th scope="colgroup" colspan="(\d)">.*?#icon-(\w+)".*?<\/svg>([^<]+)<span class="muted">([^<]+)</g)].map((match) => match.slice(1));
+  render("2026-10-01", "2026-10-01");
+  assert.deepEqual(groups(), [["5", "github", "Reported by GitHub", "premium quota, resets Oct 1"], ["4", "brand", "Counted by Copilot API", "last 7 days"]]);
+  assert.deepEqual([...element("accounts").innerHTML.matchAll(/data-column="\d"[^>]*>([^<]+)/g)].map((match) => match[1]),
+    ["Account", "Plan", "% used", "Used", "Remaining", "Total", "Tokens", "Requests", "Est. cost", "Cache hit"]);
+  render("2026-10-01", "2026-10-15");
+  assert.equal(groups()[0][3], "premium quota, current billing cycle");
+  run("state.account = 'account-0'; renderDashboard({github_accounts:[{login:'account-0',quota_reset_date:'2026-10-01',instances:[]}]})");
+  assert.match(element("identity").innerHTML, /#icon-github".*?GitHub quota<\/h2><span class="muted">Reported by GitHub for the current billing cycle · Resets Oct 1, 2026</);
+});
+
+test("d toggles account labels while preserving sorting, focus, scroll, and requests", () => {
   const calls = [];
   const { run, element, document, accountTable } = app("http://localhost/", (...args) => { calls.push(args); return new Promise(() => {}); });
   run(`renderDashboard({github_accounts:[
     {login:'account-a',display_name:'Zulu'}, {login:'account-b',display_name:'Alpha'}, {login:'unmapped'}
-  ], proxy_instances: [{name:'p1', active_login:'ACCOUNT-A', reachable:true}]}); sorts.accounts = {column:0,direction:1}; redrawTable('accounts'); state.page = 2;`);
-  const names = () => [...element("accounts").innerHTML.matchAll(/data-scope-kind="account"[^>]*>([^<]+)/g)].map((match) => match[1]);
+  ]}); sorts.accounts = {column:0,direction:1}; redrawTable('accounts'); state.page = 2;`);
+  const names = () => accountNames(element("accounts").innerHTML);
   assert.deepEqual(names(), ["account-a", "account-b", "unmapped"]);
   const originalOptions = element("scope").options;
   const otherViews = ["identity", "metrics", "trend", "models", "events"].map((id) => element(id).innerHTML);
@@ -280,7 +310,6 @@ test("d toggles account labels in both tables while preserving sorting, focus, s
   const requestCount = calls.length;
   assert.equal(document.dispatch("keydown", { key: "d" }).defaultPrevented, true);
   assert.deepEqual(names(), ["Alpha", "unmapped", "Zulu"]);
-  assert.match(element("instances").innerHTML, />Zulu<\/a>/);
   assert.equal(document.activeElement, focused);
   assert.equal(accountTable.scrollLeft, 120);
   assert.equal(run("sorts.accounts.column"), 0);
@@ -305,8 +334,8 @@ test("display mode survives refresh, toggles identity, and keeps logins in queri
   element("scope").dispatch("change");
   await new Promise(setImmediate);
   assert.equal(element("accounts-section").hidden, true);
-  assert.match(element("identity").innerHTML, /data-login="account-a">Alice<\/h3>/);
-  assert.deepEqual(element("scope").options.map((option) => [option.text, option.value]), [["All", ""], ["account-a", "account:account-a"], ["Proxy-A", "instance:Proxy-A"]]);
+  assert.match(element("identity").innerHTML, /data-login="account-a">Alice<\/h2>/);
+  assert.deepEqual(element("scope").options.map((option) => [option.text, option.value]), [["All accounts", ""], ["account-a", "account:account-a"]]);
   assert.deepEqual(calls.slice(-2), [
     "GET dashboard period=last_30_days&account=account-a",
     "GET events instance=Proxy-A&period=last_30_days&page=1&page_size=20",
@@ -326,12 +355,17 @@ test("account shortcut ignores editing, modifiers, composition, repeats, unavail
     { key: "x" }, { ctrlKey: true }, { metaKey: true }, { altKey: true },
     { repeat: true }, { isComposing: true }, { defaultPrevented: true },
     { target: { isContentEditable: true } },
-    ...["input", "textarea", "select"].map((tag) => ({ target: { closest(selector) { return selector.split(", ").includes(tag) ? this : null; } } })),
+    ...["input", "textarea", "select"].map((tag) => ({ target: { closest(selector) { return selector.split(", ").some((part) => part.startsWith(tag)) ? this : null; } } })),
   ]) {
     const before = element("accounts").innerHTML;
     document.dispatch("keydown", { key: "d", ...event });
     assert.equal(element("accounts").innerHTML, before);
     assert.equal(run("state.showAccountNames"), false);
+  }
+  const periodButton = { closest: (selector) => selector.split(", ").includes("input") ? periodButton : null };
+  for (const shown of [true, false]) {
+    document.dispatch("keydown", { key: "d", target: periodButton });
+    assert.equal(run("state.showAccountNames"), shown);
   }
   run("renderDashboard({github_accounts:[{login:'unmapped'}]})");
   document.dispatch("keydown", { key: "d" });
@@ -346,37 +380,30 @@ test("display names disambiguate duplicate labels and escape HTML", () => {
   ]})`);
   document.dispatch("keydown", { key: "D" });
   const html = element("accounts").innerHTML;
-  assert.ok(html.includes('>Alice (account-a)</a>'));
-  assert.ok(html.includes('>Alice (account-b)</a>'));
-  assert.ok(html.includes('>Alice</a>'));
+  assert.deepEqual(accountNames(html).slice(1), ["Alice", "Alice (account-a)", "Alice (account-b)"]);
   assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt;"));
   assert.ok(!html.includes("<img"));
 });
 
-test("account quota cards treat zero entitlement as unavailable", () => {
-  const { run, element } = app();
-  run(`renderQuotas({quota_snapshots:{premium_interactions:{unlimited:false,quota_remaining:0,entitlement:0,percent_remaining:0}}})`);
-  const html = element("quotas").innerHTML;
-  assert.ok(html.includes("Premium interactions"));
-  assert.ok(!html.includes("100% used"));
-  assert.ok(!html.includes("Premium interactions: 100% used"));
+test("quota cards treat zero entitlement as unavailable", () => {
+  const { run } = app();
+  const html = run("renderQuotas({quota_snapshots:{premium_interactions:{unlimited:false,quota_remaining:0,entitlement:0,percent_remaining:0}}})");
   assert.equal((html.match(/<progress /g) ?? []).length, 0);
-  assert.ok(html.includes("— used / —"));
-  assert.ok(html.includes("— remaining"));
+  assert.equal((html.match(/<dd class="stat-value">—<\/dd><dd class="stat-notes"><span>Not available<\/span><\/dd>/g) ?? []).length, 3);
 });
 
-test("account quota cards preserve metered, unlimited, and exhausted states", () => {
-  const { run, element } = app();
-  run(`renderQuotas({quota_snapshots:{
+test("quota cards preserve metered, unlimited, and exhausted states", () => {
+  const { run } = app();
+  const html = run(`renderQuotas({quota_snapshots:{
     chat:{unlimited:false,credits_used:50,quota_remaining:150,entitlement:200,percent_remaining:75},
     completions:{unlimited:true},
     premium_interactions:{unlimited:false,quota_remaining:0,entitlement:100,percent_remaining:0}
   }})`);
-  const html = element("quotas").innerHTML;
-  assert.ok(html.includes("Chat: 25% used"));
-  assert.ok(html.includes("Unlimited"));
-  assert.ok(html.includes("Premium interactions: 100% used"));
-  assert.ok(html.includes("<span>100 used / 100</span>"));
+  assert.ok(html.includes('aria-label="Chat: 25.0% used"'));
+  assert.ok(html.includes("<span>50 of 200 used</span><span>150 remaining</span>"));
+  assert.ok(html.includes('<dt>Completions</dt><dd class="stat-value">Unlimited</dd></div>'));
+  assert.ok(html.includes('<div class="card stat exhausted"><dt>Premium interactions</dt>'));
+  assert.ok(html.includes("<span>100 of 100 used</span><span>0 remaining</span>"));
 });
 
 test("cost sorting permits a single currency and resets when currencies become incomparable", () => {
@@ -384,8 +411,8 @@ test("cost sorting permits a single currency and resets when currencies become i
   run(`const models = [
     {model:'A',costs:[{currency:'USD',total_cost_nanos:200}]},
     {model:'B',costs:[{currency:'USD',total_cost_nanos:100}]}
-  ]; sorts.models = {column:8,direction:1}; renderModels(models);`);
-  assert.ok(element("models").innerHTML.indexOf('class="text-cell">B') < element("models").innerHTML.indexOf('class="text-cell">A'));
+  ]; sorts.models = {column:4,direction:1}; renderModels(models);`);
+  assert.deepEqual(modelNames(element("models").innerHTML), ["B", "A"]);
   run("models[1].costs[0].currency = 'EUR'; renderModels(models)");
   assert.ok(element("models").innerHTML.includes('disabled title="Cost sorting requires a single currency"'));
   assert.equal(run("sorts.models.column"), 0);
@@ -400,14 +427,14 @@ test("account quota absolute values remain independently sortable", () => {
     {login:'AbsoluteHigh',quota_snapshots:{premium_interactions:{unlimited:false,credits_used:5000,remaining:0,quota_remaining:800,entitlement:1000,percent_remaining:80}}},
     {login:'PercentHigh',quota_snapshots:{premium_interactions:{unlimited:false,credits_used:90,remaining:700,quota_remaining:10,entitlement:100,percent_remaining:10}}},
     {login:'RemainingLow',quota_snapshots:{premium_interactions:{unlimited:false,credits_used:1,remaining:50,quota_remaining:1,entitlement:300,percent_remaining:0.3}}}
-  ]; sorts.accounts = {column:3,direction:-1}; renderAccounts(accounts);`);
-  const names = () => [...element("accounts").innerHTML.matchAll(/data-scope-kind="account"[^>]*>([^<]+)/g)].map((match) => match[1]);
+  ]; sorts.accounts = {column:3,direction:-1}; renderAccounts(accounts, []);`);
+  const names = () => accountNames(element("accounts").innerHTML);
   assert.deepEqual(names(), ["RemainingLow", "AbsoluteHigh", "PercentHigh", "Missing", "Unlimited", "ZeroQuota"]);
-  run("sorts.accounts = {column:2,direction:-1}; renderAccounts(accounts)");
+  run("sorts.accounts = {column:2,direction:-1}; renderAccounts(accounts, [])");
   assert.deepEqual(names(), ["RemainingLow", "PercentHigh", "AbsoluteHigh", "Missing", "Unlimited", "ZeroQuota"]);
-  run("sorts.accounts = {column:4,direction:1}; renderAccounts(accounts)");
+  run("sorts.accounts = {column:4,direction:1}; renderAccounts(accounts, [])");
   assert.deepEqual(names(), ["RemainingLow", "PercentHigh", "AbsoluteHigh", "Missing", "Unlimited", "ZeroQuota"]);
-  run("sorts.accounts = {column:5,direction:-1}; renderAccounts(accounts)");
+  run("sorts.accounts = {column:5,direction:-1}; renderAccounts(accounts, [])");
   assert.deepEqual(names(), ["AbsoluteHigh", "RemainingLow", "PercentHigh", "Missing", "Unlimited", "ZeroQuota"]);
   assert.ok(element("accounts").innerHTML.includes('>1,000</td>'));
   assert.equal(run("quotaTotal(accounts[1].quota_snapshots.premium_interactions)"), "Unlimited");
@@ -433,14 +460,13 @@ test("metered quotas use the allowance basis in account rows and detail cards", 
   const { run, element } = app();
   run(`const quota = {unlimited:false,has_quota:false,credits_used:14517,entitlement:13000,remaining:807,quota_remaining:807.7,percent_remaining:6.2};
     const account = {login:'Capped',quota_snapshots:{premium_interactions:quota}};
-    renderAccounts([account]); renderQuotas(account);`);
+    renderAccounts([account], []);`);
   assert.equal(run("usedValue(quota)"), 12192.3);
   assert.equal(run("usedPercentValue(quota)"), 93.8);
   assert.equal(run("quotaRemaining(quota)"), "807.7");
   assert.ok(element("accounts").innerHTML.includes('<td class="number">12,192.3</td><td class="number">807.7</td><td class="number">13,000</td>'));
-  assert.ok(element("quotas").innerHTML.includes("Premium interactions: 93.8% used"));
-  assert.ok(element("quotas").innerHTML.includes("12,192.3 used / 13,000"));
-  assert.ok(element("quotas").innerHTML.includes("807.7 remaining"));
+  assert.ok(run("renderQuotas(account)").includes("Premium interactions: 93.8% used"));
+  assert.ok(run("renderQuotas(account)").includes("<span>12,192.3 of 13,000 used</span><span>807.7 remaining</span>"));
 });
 
 test("partial metered quotas preserve known values and distinguish missing from zero", () => {
@@ -465,103 +491,146 @@ test("partial metered quotas preserve known values and distinguish missing from 
   assert.equal(run("usedPercentValue({unlimited:false,percent_remaining:105})"), 0);
 });
 
-test("Today hides daily usage, other periods restore it, and table sorting leaves chart chronological", () => {
+test("table sorting leaves the chart chronological", () => {
   const { run, element } = app();
-  run(`const days = [{date:'2026-09-08',totals:{total_tokens:100}}, {date:'2026-09-09',totals:{total_tokens:200}}];
-    state.period = 'today'; renderTrend(days);`);
-  assert.equal(element("trend-section").hidden, true);
-  assert.equal(element("trend").innerHTML, "");
-  run("state.period = 'last_7_days'; renderTrend(days)");
-  assert.equal(element("trend-section").hidden, false);
+  run(`const days = [{date:'2026-09-08',totals:{total_tokens:100}}, {date:'2026-09-09',totals:{total_tokens:200}}]; renderTrend(days);`);
   const chart = element("trend").innerHTML.split("</svg>")[0];
   run("sorts.days = {column:1,direction:-1}; renderTrend(days)");
-  assert.equal(element("trend").innerHTML.split("</svg>")[0], chart);
-  assert.ok(element("trend").innerHTML.indexOf('<td>2026-09-09') < element("trend").innerHTML.indexOf('<td>2026-09-08'));
-  run("renderTrend(null)");
-  assert.ok(element("trend").innerHTML.includes("—"));
+  const html = element("trend").innerHTML;
+  assert.equal(html.split("</svg>")[0], chart);
+  assert.ok(html.indexOf('class="text">Sep 9, 2026') < html.indexOf('class="text">Sep 8, 2026'));
 });
 
-test("daily usage identifies zero-filled dates without changing their displayed values", () => {
+test("daily usage distinguishes unavailable, empty, and unrecorded days", () => {
   const { run, element } = app();
-  run(`state.period = 'last_7_days'; renderTrend([
+  run("renderTrend(null)");
+  assert.match(element("trend").innerHTML, /Usage is unavailable\./);
+  run("renderTrend([{date:'2026-09-08',recorded:false,totals:{total_tokens:0}}])");
+  assert.match(element("trend").innerHTML, /No usage in this period\./);
+  run("renderTrend([{date:'2026-09-08',totals:{total_tokens:0,request_count:35,costs:[]}}])");
+  assert.match(element("trend").innerHTML, /<svg .*<td class="number">0<\/td><td class="number">35<\/td>/s);
+  assert.doesNotMatch(element("trend").innerHTML, /NaN/);
+  run(`renderTrend([
     {date:'2026-09-08',recorded:false,totals:{total_tokens:0,request_count:0,costs:[]}},
     {date:'2026-09-09',recorded:true,totals:{total_tokens:200,request_count:1,costs:[]}}
   ])`);
-  assert.ok(element("trend").innerHTML.includes("Dates without recorded usage are shown as zero."));
-  assert.ok(!element("trend").innerHTML.includes("<title>"));
+  assert.ok(element("trend").innerHTML.includes('Sep 8, 2026<span class="cell-note">Not recorded</span></th><td class="number">0</td><td class="number">0</td>'));
   assert.ok(run("trendTooltip({date:'2026-09-08',recorded:false,totals:{total_tokens:0}})").includes("No recorded usage"));
-  assert.ok(element("trend").innerHTML.includes('<td>2026-09-08 <span class="not-recorded">Not recorded</span></td><td class="number">0</td><td class="number">0</td>'));
-  run(`renderTrend([{date:'2026-09-09',recorded:true,totals:{total_tokens:200}}])`);
-  assert.ok(!element("trend").innerHTML.includes("Dates without recorded usage"));
-  assert.ok(!element("trend").innerHTML.includes("Not recorded"));
 });
 
-test("daily usage provides an interactive exact-value tooltip without changing chart data", () => {
+test("model families match by name, with or without a provider prefix", () => {
+  const { run } = app();
+  for (const [family, models] of Object.entries({
+    gpt: ["gpt-6.2-sol", "GPT-5.4", "codex-auto-review", "o4-mini", "o3", "openai/gpt-6-luna"],
+    claude: ["claude-opus-5.6", "anthropic/claude-haiku-5.5"],
+    gemini: ["gemini-4-neon", "openrouter/google/gemini-helium"],
+    other: ["grok-4.7", "kimi-k3.1-pro", "mai-code-2", "deepseek/deepseek-v4", "olmo-3", "my-gpt-clone", ""],
+  })) for (const model of models) assert.equal(run(`modelFamily(${JSON.stringify(model)}).id`), family, model);
+});
+
+test("daily usage stacks model families in the colors of the model breakdown", () => {
   const { run, element } = app();
-  run(`state.period = 'last_7_days'; renderTrend([
-    {date:'2026-09-08',recorded:true,totals:{total_tokens:1234567,request_count:42,costs:[{currency:'USD',total_cost_nanos:1250000000}]}},
-    {date:'2026-09-09',recorded:true,totals:{total_tokens:2000000,request_count:50,costs:[]}}
-  ])`);
-  assert.ok(element("trend").innerHTML.includes('class="chart-plot" tabindex="0"'));
-  assert.ok(element("trend").innerHTML.includes('class="chart-guide"'));
-  assert.ok(element("trend").innerHTML.includes('class="chart-tooltip" role="status"'));
-  assert.ok(run("trendTooltip({date:'2026-09-08',recorded:true,totals:{total_tokens:1234567,request_count:42,costs:[{currency:'USD',total_cost_nanos:1250000000}]}})").includes("1.23M"));
-  assert.ok(run("trendTooltip({date:'2026-09-08',recorded:true,totals:{total_tokens:1234567,request_count:42,costs:[{currency:'USD',total_cost_nanos:1250000000}]}})").includes("USD 1.25"));
-  assert.ok(run("trendTooltip({date:'2026-09-07',recorded:false,totals:{total_tokens:0}})").includes("No recorded usage"));
-  assert.equal(run("trendIndexAt(50, 50, 750, 8)"), 0);
-  assert.equal(run("trendIndexAt(400, 50, 750, 8)"), 4);
-  assert.equal(run("trendIndexAt(800, 50, 750, 8)"), 7);
+  const models = Object.entries({ "kimi-k3.1-pro": 50, "gemini-4-neon": 300, "claude-opus-5.6": 700, "gpt-6-luna": 100, "grok-4.7": 250, "claude-haiku-5.5": 200, "gpt-6.2-sol": 800 }).map(([model, total_tokens]) => ({ model, total_tokens }));
+  run(`renderDashboard(${JSON.stringify({ telemetry: { by_model: models, days: [
+    { date: "2026-09-08", recorded: true, totals: { total_tokens: 90 }, by_model: [{ model: "gemini-4-neon", total_tokens: 90 }] },
+    { date: "2026-09-09", recorded: true, totals: { total_tokens: 2400, request_count: 42, costs: [{ currency: "USD", total_cost_nanos: 1250000000 }] }, by_model: models },
+  ] } })})`);
+  const trend = element("trend").innerHTML;
+  assert.deepEqual([...trend.matchAll(/<path class="family-(\w+)"/g)].map((match) => match[1]), ["gemini", "gpt", "claude", "gemini", "other"]);
+  assert.deepEqual([...trend.split('class="legend">')[1].split("</ul>")[0].matchAll(/family-(\w+)"[^>]*><\/i>([^<]+)/g)].map((match) => `${match[1]} ${match[2]}`),
+    ["gpt GPT", "claude Claude", "gemini Gemini", "other Other"]);
+  const breakdown = element("models").innerHTML;
+  assert.deepEqual([...breakdown.matchAll(/class="dot family-(\w+)" aria-hidden="true"><\/i>([^<]+).*?class="meter-cell family-(\w+)"/g)].map((match) => `${match[2]} ${match[1]} ${match[3]}`),
+    ["gpt-6.2-sol gpt gpt", "claude-opus-5.6 claude claude", "gemini-4-neon gemini gemini", "grok-4.7 other other", "claude-haiku-5.5 claude claude", "gpt-6-luna gpt gpt", "kimi-k3.1-pro other other"]);
+  assert.ok(breakdown.includes('aria-label="33.3% of tokens"'));
+  const tooltip = run("trendTooltip(chartDays[1])");
+  for (const text of ["Wed, Sep 9, 2026", "Total tokens</dt><dd>2.4K", "GPT</dt><dd>900", "Claude</dt><dd>900", "Gemini</dt><dd>300", "Other</dt><dd>300", "Requests</dt><dd>42", "$1.25"]) assert.ok(tooltip.includes(text), text);
 });
 
-test("daily usage interaction updates only on date changes and preserves keyboard position after Escape", () => {
-  const { run, chart } = app();
-  run(`state.period = 'last_7_days'; renderTrend([
+test("daily usage scales to round ticks and labels days without overlap", () => {
+  const { run, element } = app();
+  for (const [max, step, top] of [[135_400_000, 50_000_000, 150_000_000], [80, 20, 80], [9_100, 2_500, 10_000], [1, 1, 1]]) {
+    assert.deepEqual(JSON.parse(run(`JSON.stringify(chartScale(${max}))`)), { step, top });
+  }
+  for (const [cardWidth, count, last, minimum] of [[800, 30, "Sep 30", 6], [800, 366, "Sep 30, 2026", 4], [800, 2500, "Sep 30, 2026", 4], [286, 366, "Sep 30, 2026", 2], [286, 2500, "Sep 30, 2026", 2]]) {
+    element("trend").clientWidth = cardWidth;
+    const days = Array.from({ length: count }, (_, index) => ({ date: new Date(Date.UTC(2026, 8, 30 - count + 1 + index)).toISOString().slice(0, 10), totals: { total_tokens: 100 + index } }));
+    run(`renderTrend(${JSON.stringify(days)})`);
+    const labels = [...element("trend").innerHTML.matchAll(/<text x="([\d.]+)" y="[\d.]+" text-anchor="(middle|end)">([A-Z][^<]+)</g)].map(([, x, anchor, text]) => {
+      const width = text.length * 6.5, right = Number(x) + (anchor === "end" ? 0 : width / 2);
+      return { text, left: right - width, right };
+    });
+    assert.equal(labels.at(-1).text, last);
+    assert.ok(labels.length >= minimum, `${count} days in ${cardWidth}px: ${labels.length} labels`);
+    for (let index = 1; index < labels.length; index++) assert.ok(labels[index].left - labels[index - 1].right >= 6, `${count} days in ${cardWidth}px: ${labels[index - 1].text} | ${labels[index].text}`);
+  }
+});
+
+const threeDays = `renderTrend([
     {date:'2026-09-08',recorded:true,totals:{total_tokens:100,request_count:1,costs:[]}},
     {date:'2026-09-09',recorded:true,totals:{total_tokens:200,request_count:2,costs:[]}},
     {date:'2026-09-10',recorded:true,totals:{total_tokens:300,request_count:3,costs:[]}}
-  ])`);
+  ])`;
+
+test("daily usage interaction updates only on date changes and preserves keyboard position after Escape", () => {
+  const { run, chart } = app();
+  run(threeDays);
   chart.hitArea.dispatch("pointermove", { clientX: 400 });
-  assert.ok(chart.tooltip.innerHTML.includes("2026-09-09"));
+  assert.ok(chart.tooltip.innerHTML.includes("Sep 9, 2026"));
+  assert.equal(chart.cursor.getAttribute("visibility"), "visible");
   const writes = chart.tooltip.innerHTMLWrites;
   chart.hitArea.dispatch("pointermove", { clientX: 410 });
   assert.equal(chart.tooltip.innerHTMLWrites, writes);
   chart.plot.dispatch("keydown", { key: "Escape" });
   assert.equal(chart.tooltip.hidden, true);
+  assert.equal(chart.cursor.getAttribute("visibility"), "hidden");
   chart.plot.dispatch("keydown", { key: "ArrowRight" });
-  assert.ok(chart.tooltip.innerHTML.includes("2026-09-10"));
+  assert.ok(chart.tooltip.innerHTML.includes("Sep 10, 2026"));
 });
 
 test("touch selects the tapped date before focus and pointer events are limited to the hit area", () => {
   const { run, chart } = app();
-  run(`state.period = 'last_7_days'; renderTrend([
-    {date:'2026-09-08',recorded:true,totals:{total_tokens:100}},
-    {date:'2026-09-09',recorded:true,totals:{total_tokens:200}},
-    {date:'2026-09-10',recorded:true,totals:{total_tokens:300}}
-  ])`);
+  run(threeDays);
   chart.plot.dispatch("pointermove", { clientX: 700 });
   assert.equal(chart.tooltip.hidden, true);
   chart.hitArea.dispatch("pointerdown", { pointerType: "touch", clientX: 50 });
-  assert.ok(chart.tooltip.innerHTML.includes("2026-09-08"));
+  assert.ok(chart.tooltip.innerHTML.includes("Sep 8, 2026"));
   assert.equal(chart.tooltip.innerHTMLWrites, 1);
 });
 
-test("daily usage tooltip stays inside the plot without changing its layout", () => {
+test("daily usage tooltip sits beside the selected day and stays inside the plot", () => {
   const { run, chart } = app();
-  chart.plot.getBoundingClientRect = () => ({ left: 100, top: 200, width: 800, height: 220 });
-  chart.svg.getBoundingClientRect = () => ({ left: 116, top: 204, width: 768, height: 220 });
-  run(`state.period = 'last_7_days'; renderTrend([
-    {date:'2026-09-08',recorded:true,totals:{total_tokens:300}},
-    {date:'2026-09-09',recorded:true,totals:{total_tokens:200}},
-    {date:'2026-09-10',recorded:true,totals:{total_tokens:140}}
-  ])`);
-  chart.hitArea.dispatch("pointermove", { clientX: 884 });
-  const left = Number.parseFloat(chart.tooltip.style.left);
-  const top = Number.parseFloat(chart.tooltip.style.top);
-  assert.ok(chart.tooltip.innerHTML.includes("2026-09-10"));
-  assert.equal(left, 570);
-  assert.ok(left >= 8 && left + chart.tooltip.offsetWidth <= 792);
-  assert.ok(top >= 8 && top + chart.tooltip.offsetHeight <= 212);
-  assert.equal(chart.plot.style.paddingBottom, undefined);
+  run(threeDays);
+  const place = (clientX) => {
+    chart.hitArea.dispatch("pointermove", { clientX });
+    return Number.parseFloat(chart.tooltip.style.left);
+  };
+  const width = 760, { offsetWidth } = chart.tooltip;
+  assert.ok(place(100) > 100);
+  const left = place(700);
+  assert.ok(left >= 0 && left + offsetWidth < 700 && left + offsetWidth <= width);
+});
+
+test("Today is charted against the last seven days", async () => {
+  const calls = [];
+  const fetch = async (url) => {
+    const period = url.searchParams.get("period");
+    calls.push(period);
+    const day = (date, total_tokens) => ({ date, recorded: true, totals: { total_tokens } });
+    const telemetry = period === "today"
+      ? { period, totals: { total_tokens: 5 }, by_model: [{ model: "today-model", total_tokens: 5 }], days: [day("2026-09-09", 5)] }
+      : { period, totals: { total_tokens: 12 }, by_model: [{ model: "week-model", total_tokens: 7 }, { model: "today-model", total_tokens: 5 }], days: [day("2026-09-08", 7), day("2026-09-09", 5)] };
+    return { ok: true, status: 200, json: async () => ({ data: { telemetry }, errors: period === "today" ? [] : [{ target: "a", operation: "usage", message: "week failed" }] }) };
+  };
+  const { element } = app("http://localhost/?period=today", fetch);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, ["today", "last_7_days"]);
+  assert.match(element("trend").innerHTML, /class="chart chart-today"/);
+  assert.equal(element("trend").innerHTML.match(/class="chart-day"/g).length, 2);
+  assert.equal(element("trend-note").textContent, "Tokens by model family · Last 7 days");
+  assert.ok(element("metrics").innerHTML.includes('<dd class="stat-value">5</dd>'));
+  assert.deepEqual(modelNames(element("models").innerHTML), ["today-model"]);
+  assert.match(element("errors-list").innerHTML, /week failed/);
 });
 
 test("filters follow the page URL and browser history", async () => {
@@ -589,7 +658,7 @@ test("filters follow the page URL and browser history", async () => {
   location.hash = "errors-section";
   popstate();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls, ["/copilot/api/v1/dashboard?period=today"]);
+  assert.deepEqual(calls, ["/copilot/api/v1/dashboard?period=today", "/copilot/api/v1/dashboard?period=last_7_days"]);
   assert.equal(element("period").value, "today");
 });
 
@@ -606,10 +675,9 @@ function dashboardFixture(url, accounts = ["account-a"], models) {
   const proxy_instances = github_accounts.flatMap((a) => a.instances.map((name) => ({ name, active_login: a.login, reachable: true, totals: { request_count: 45 } })));
   const account = github_accounts.find((a) => a.login.toLowerCase() === url.searchParams.get("account")?.toLowerCase());
   const instance = url.searchParams.get("instance");
-  const live_instance = instance || (account?.instances.length === 1 ? account.instances[0] : null);
   return {
-    github_accounts, proxy_instances, proxy_models: live_instance ? models : null,
-    scope: { kind: instance ? "instance" : account ? "account" : "all", account: account?.login, instance, live_instance },
+    github_accounts, proxy_instances, proxy_models: account || instance ? models : null,
+    scope: { kind: instance ? "instance" : account ? "account" : "all", account: account?.login, instance },
     telemetry: { totals: { total_tokens: 1234 } },
   };
 }
@@ -634,18 +702,18 @@ test("refresh keeps the current view, locks paging, and ignores repeat syncs whi
   const metrics = element("metrics").innerHTML, events = element("events").innerHTML;
   assert.ok(events.includes("account-a-p1"));
   pending.add("sync").add("dashboard").add("events");
-  element("controls").dispatch("submit");
+  element("refresh").dispatch("click");
   assert.equal(element("metrics").innerHTML, metrics);
   assert.equal(element("events").innerHTML, events);
   assert.equal(element("content").getAttribute("aria-busy"), "true");
   assert.equal(element("next").disabled, true);
-  assert.equal(element("refresh").textContent, "Syncing…");
+  assert.equal(element("refresh-label").textContent, "Refreshing…");
   assert.equal(element("refresh").getAttribute("aria-disabled"), "true");
   const requests = calls.length;
-  element("controls").dispatch("submit");
+  element("refresh").dispatch("click");
   assert.equal(calls.length, requests);
   run("void refresh()");
-  assert.equal(element("refresh").textContent, "Refresh");
+  assert.equal(element("refresh-label").textContent, "Refresh");
   assert.equal(element("refresh").getAttribute("aria-disabled"), "false");
 });
 
@@ -668,7 +736,7 @@ test("events are replaced only when the account or period changes", async () => 
   await new Promise((resolve) => setImmediate(resolve));
   const events = element("events").innerHTML;
   pending.add("events");
-  element("controls").dispatch("submit");
+  element("refresh").dispatch("click");
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(element("events").innerHTML, events);
   element("scope").value = "account:account-b";
@@ -690,19 +758,28 @@ test("account URLs adopt the canonical login so in-page links do not reload", as
   popstate();
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, []);
-  assert.deepEqual(element("scope").options.map((option) => option.value), ["", "account:account-a", "instance:account-a"]);
+  assert.deepEqual(element("scope").options.map((option) => option.value), ["", "account:account-a"]);
+});
+
+test("clicking anywhere in an account row opens it unless text is selected or a new tab is requested", () => {
+  for (const [selection, event, search] of [["", {}, "?account=Alice"], ["67,680", {}, ""], ["", { metaKey: true }, ""], ["", { button: 1 }, ""]]) {
+    const { element, document, location, scrolled } = app("http://localhost/", undefined, undefined, { selection });
+    const link = { dataset: { scopeKind: "account", scopeValue: "Alice" } };
+    const row = { querySelector: () => link }, cell = { closest: (selector) => selector === "tr" ? row : null };
+    element("content").dispatch("click", { target: cell, ...event });
+    assert.equal(location.search, search);
+    assert.equal(document.activeElement, search ? element("content") : null);
+    assert.deepEqual(scrolled, search ? [0] : []);
+  }
 });
 
 test("supported models are expanded by default for a single account and hidden for all accounts", async () => {
-  assert.match(indexHTML, /id="supported-models-section"[^>]+ hidden>/);
-  assert.match(indexHTML, /id="supported-models-toggle"[^>]+aria-expanded="true" aria-controls="supported-models-body">Hide<\/button>/);
-  assert.match(indexHTML, /<div id="supported-models-body">/);
   const { fetch } = controllableFetch(["Alice"], [{ id: "model-a" }]);
   const { element, run } = app("http://localhost/?account=Alice", fetch);
   await new Promise(setImmediate);
-  const toggle = element("supported-models-toggle"), body = element("supported-models-body");
+  const toggle = element("supported-models-toggle"), body = element("supported-models");
   assert.equal(element("supported-models-section").hidden, false);
-  assert.equal(element("supported-models-count").textContent, "1 model");
+  assert.equal(element("supported-models-note").textContent, "1 model");
   assert.equal(body.hidden, false);
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
   assert.equal(toggle.textContent, "Hide");
@@ -731,18 +808,17 @@ test("supported models keep the collapsed state and filter for the same account"
   filter.dispatch("input");
   element("supported-models-toggle").dispatch("click");
   const assertPreserved = () => {
-    assert.equal(element("supported-models-body").hidden, true);
+    assert.equal(element("supported-models").hidden, true);
     assert.equal(element("supported-models-toggle").getAttribute("aria-expanded"), "false");
     assert.equal(filter.value, "MoDeL-A");
-    assert.equal(element("supported-models-count").textContent, "2 models");
-    assert.equal(element("supported-models-match").textContent, "Showing 1 of 2");
+    assert.equal(element("supported-models-note").textContent, "1 of 2 models");
     assert.doesNotMatch(element("supported-models").innerHTML, /model-b/);
   };
   element("period").value = "today";
   element("period").dispatch("change");
   await new Promise(setImmediate);
   assertPreserved();
-  element("controls").dispatch("submit");
+  element("refresh").dispatch("click");
   await new Promise(setImmediate);
   assertPreserved();
   location.search = "?account=ALICE&period=lifetime";
@@ -761,15 +837,15 @@ test("supported models reset the toggle state and filter when navigation changes
     filter.value = "model-a";
     filter.dispatch("input");
     toggle.dispatch("click");
-    assert.equal(element("supported-models-body").hidden, true);
-    assert.equal(element("supported-models-match").textContent, "Showing 1 of 2");
+    assert.equal(element("supported-models").hidden, true);
+    assert.equal(element("supported-models-note").textContent, "1 of 2 models");
   };
   const assertReset = () => {
-    assert.equal(element("supported-models-body").hidden, false);
+    assert.equal(element("supported-models").hidden, false);
     assert.equal(toggle.getAttribute("aria-expanded"), "true");
     assert.equal(toggle.textContent, "Hide");
     assert.equal(filter.value, "");
-    assert.equal(element("supported-models-match").textContent, "");
+    assert.equal(element("supported-models-note").textContent, "2 models");
     assert.match(element("supported-models").innerHTML, /model-b/);
   };
   collapseAndFilter();
@@ -791,7 +867,7 @@ test("supported models filter by ID and actual owner and group by the full catal
     { id: 'vendor/three', owned_by: 'Other' }, { id: 'alpha-two', owned_by: ' alpha ' },
   ])`);
   const html = () => element("supported-models").innerHTML;
-  const headings = () => [...html().matchAll(/<h3 class="model-group-title">([^<]+)<\/h3>/g)].map((match) => match[1]);
+  const headings = () => [...html().matchAll(/<h4>([^<]+)<\/h4>/g)].map((match) => match[1]);
   assert.deepEqual(headings(), ["alpha", "Other", "Zeta", "Other"]);
   assert.ok(html().indexOf("vendor/three") < html().indexOf("vendor/four"));
   assert.ok(html().indexOf("vendor/four") < html().indexOf("unlabeled"));
@@ -801,51 +877,48 @@ test("supported models filter by ID and actual owner and group by the full catal
   assert.deepEqual(headings(), ["Other"]);
   assert.match(html(), /vendor\/three/);
   assert.doesNotMatch(html(), /unlabeled/);
-  assert.equal(element("supported-models-match").textContent, "Showing 1 of 4");
+  assert.equal(element("supported-models-note").textContent, "1 of 4 models");
   filter.value = "VENDOR/FOUR";
   filter.dispatch("input");
   assert.deepEqual(headings(), ["Zeta"]);
   assert.match(html(), /vendor\/four/);
   filter.value = "missing";
   filter.dispatch("input");
-  assert.equal(element("supported-models-match").textContent, "Showing 0 of 4");
-  assert.match(html(), /No models match the current filter\./);
+  assert.equal(element("supported-models-note").textContent, "0 of 4 models");
+  assert.match(html(), /No models match the filter\./);
 });
 
-test("supported models show a flat grid for one owner and escape text and copy attributes", () => {
+test("supported models show a flat list for one owner and escape text and copy attributes", () => {
   const { run, element } = app();
   const id = `provider/<tag a="x">&'`;
   const escaped = "provider/&lt;tag a=&quot;x&quot;&gt;&amp;&#39;";
   const html = () => element("supported-models").innerHTML;
   run(`renderSupportedModels(${JSON.stringify([{ id, owned_by: "vendor" }, { id: "model-b", owned_by: "vendor" }])})`);
-  assert.match(html(), /^<div class="model-grid">/);
+  assert.match(html(), /^<div class="chips">/);
   assert.doesNotMatch(html(), /model-group/);
   assert.ok(html().includes(`<code>${escaped}</code>`));
   assert.ok(html().includes(`data-copy-model="${escaped}" aria-label="Copy ${escaped}"`));
   run(`renderSupportedModels(${JSON.stringify([{ id, owned_by: '<tag "owner">' }, { id: "model-b" }])})`);
-  assert.ok(html().includes("&lt;tag &quot;owner&quot;&gt;</h3>"));
+  assert.ok(html().includes("&lt;tag &quot;owner&quot;&gt;</h4>"));
   assert.doesNotMatch(html(), /<tag/);
 });
 
 test("supported models distinguish an unavailable catalog from an empty one", () => {
   const { run, element } = app();
-  const count = element("supported-models-count"), match = element("supported-models-match");
-  const toolbar = element("supported-models-toolbar"), list = element("supported-models");
+  const note = element("supported-models-note"), filter = element("supported-models-filter"), list = element("supported-models");
   run(`state.supportedModelsQuery = "model"; renderSupportedModels([{ id: "model-a" }])`);
-  assert.equal(toolbar.hidden, false);
-  assert.equal(match.textContent, "Showing 1 of 1");
+  assert.equal(filter.hidden, false);
+  assert.equal(note.textContent, "1 of 1 model");
   for (const unavailable of ["null", "undefined"]) {
     run(`renderSupportedModels(${unavailable})`);
-    assert.equal(count.textContent, "Unavailable");
-    assert.equal(toolbar.hidden, true);
-    assert.equal(match.textContent, "");
-    assert.match(list.innerHTML, /Proxy models unavailable\./);
+    assert.equal(note.textContent, "");
+    assert.equal(filter.hidden, true);
+    assert.match(list.innerHTML, /Supported models are unavailable\./);
   }
   run("renderSupportedModels([])");
-  assert.equal(count.textContent, "0 models");
-  assert.equal(toolbar.hidden, true);
-  assert.equal(match.textContent, "");
-  assert.match(list.innerHTML, /No models reported by this proxy\./);
+  assert.equal(note.textContent, "0 models");
+  assert.equal(filter.hidden, true);
+  assert.match(list.innerHTML, /No supported models reported\./);
 });
 
 function modelCopyHarness(browser) {
@@ -861,17 +934,19 @@ function modelCopyHarness(browser) {
     clearTimeout(timer) { timers.delete(timer); },
   });
   const button = element("test-copy-button");
+  const icon = element("test-copy-icon");
   button.dataset = { copyModel: "provider/model-a" };
-  button.textContent = "Copy";
-  return { button, document, timers, element, click: () => element("content").dispatch("click", { target: button }) };
+  button.querySelector = () => icon;
+  return { button, icon, document, timers, element, click: () => element("content").dispatch("click", { target: button }) };
 }
 
-test("copying a supported model announces success, resets the timer, and skips disconnected buttons", async () => {
+test("copying a supported model announces success and restores the icon after the latest copy", async () => {
   const copied = [];
-  const { button, click, element, timers } = modelCopyHarness({ navigator: { clipboard: { async writeText(id) { copied.push(id); } } } });
+  const { button, icon, click, element, timers } = modelCopyHarness({ navigator: { clipboard: { async writeText(id) { copied.push(id); } } } });
   click();
   await new Promise(setImmediate);
-  assert.equal(button.textContent, "Copied");
+  assert.equal(button.dataset.copied, "ok");
+  assert.equal(icon.getAttribute("href"), "#icon-check");
   assert.equal(element("announcement").textContent, "Copied provider/model-a.");
   assert.deepEqual([...timers.keys()], [1]);
   click();
@@ -879,12 +954,8 @@ test("copying a supported model announces success, resets the timer, and skips d
   assert.deepEqual(copied, ["provider/model-a", "provider/model-a"]);
   assert.deepEqual([...timers.keys()], [2]);
   timers.get(2)();
-  assert.equal(button.textContent, "Copy");
-  click();
-  await new Promise(setImmediate);
-  button.isConnected = false;
-  timers.get(3)();
-  assert.equal(button.textContent, "Copied");
+  assert.equal(button.dataset.copied, undefined);
+  assert.equal(icon.getAttribute("href"), "#icon-copy");
 });
 
 test("copy fallback runs when clipboard access is missing or rejected and restores focus", async () => {
@@ -908,46 +979,47 @@ test("copy fallback runs when clipboard access is missing or rejected and restor
     assert.equal(document.body.children.length, 0);
     assert.equal(document.activeElement, button);
     const failed = mode === "failed" || mode === "threw";
-    assert.equal(button.textContent, failed ? "Failed" : "Copied");
+    assert.equal(button.dataset.copied, failed ? "failed" : "ok");
     assert.equal(element("announcement").textContent, `${failed ? "Could not copy" : "Copied"} provider/model-a.`);
     timers.get(1)();
-    assert.equal(button.textContent, "Copy");
+    assert.equal(button.dataset.copied, undefined);
   }
 });
 
 test("quota cards lead with premium interactions, omit bars for unlimited quotas, and warn from 90%", () => {
-  const { run, element } = app();
-  run(`renderQuotas({quota_snapshots:{
+  const { run } = app();
+  let html = run(`renderQuotas({quota_snapshots:{
     chat:{unlimited:true}, completions:{unlimited:true},
     premium_interactions:{unlimited:false,entitlement:300,quota_remaining:30,percent_remaining:10}
   }})`);
-  let html = element("quotas").innerHTML;
   assert.ok(html.indexOf("Premium interactions") < html.indexOf("Chat"));
   assert.equal((html.match(/<progress /g) ?? []).length, 1);
-  assert.ok(html.includes('<span class="warning">90% used</span>'));
-  assert.ok(html.includes('<progress class="warning" value="90"'));
-  assert.ok(!html.includes("Unlimited remaining"));
-  run("renderQuotas({quota_snapshots:{premium_interactions:{unlimited:true,credits_used:120}}})");
-  html = element("quotas").innerHTML;
+  assert.ok(html.includes('<div class="card stat warning"><dt>Premium interactions</dt><dd class="stat-value">90.0%<small>used</small></dd>'));
+  html = run("renderQuotas({quota_snapshots:{premium_interactions:{unlimited:true,credits_used:120}}})");
   assert.ok(html.includes("<span>120 used</span>"));
   assert.equal((html.match(/<progress /g) ?? []).length, 0);
   assert.equal(run("usageLevel(89.94)"), "");
   assert.equal(run("usageLevel(89.96)"), "warning");
   assert.equal(run("usageLevel(100)"), "exhausted");
-  assert.ok(run("quotaUsage({unlimited:false,entitlement:100,quota_remaining:10,percent_remaining:10})").startsWith('<span class="quota-usage warning">'));
+  assert.ok(run("quotaUsage({unlimited:false,entitlement:100,quota_remaining:10,percent_remaining:10})").startsWith('<span class="meter-cell warning">'));
 });
 
-test("data source errors are summarized above the usage content", () => {
+test("data source errors are deduplicated and limited to the selected account", () => {
   const { run, element } = app();
-  run(`state.dashboardErrors = [
-    {target:'a',operation:'usage',message:'HTTP 500'}, {target:'a',operation:'usage',message:'HTTP 500'},
-    {target:'b',operation:'token-usage',message:'timeout'}
-  ]; renderErrors()`);
-  assert.equal(element("errors-alert").hidden, false);
-  assert.equal(element("errors-alert").innerHTML, '<span>2 data source errors.</span> <a href="#errors-section">View details</a>');
-  assert.ok(element("errors").innerHTML.includes('aria-label="Data source errors table"'));
+  run(`const usage = { github_accounts: [{login:'Alice',instances:['a']}, {login:'Bob',instances:['b']}], proxy_instances: [{name:'a',active_login:'Alice'}, {name:'b',active_login:'Bob'}, {name:'c',active_login:null}, {name:'d',active_login:null}] };
+    state.dashboardErrors = [
+      {target:'a',operation:'usage',message:'HTTP 500'}, {target:'a',operation:'usage',message:'HTTP 500'},
+      {target:'b',operation:'token-usage',message:'timeout'}, {target:'c',operation:'usage',message:'c failed'}, {target:'d',operation:'usage',message:'d failed'}, {target:'docker',operation:'discovery',message:'denied'}
+    ]; renderDashboard(usage); renderErrors()`);
+  assert.equal(element("errors").hidden, false);
+  const messages = () => [...element("errors-list").innerHTML.matchAll(/<td class="text">([^<]+)<\/td><\/tr>/g)].map((match) => match[1]);
+  assert.equal(element("errors-summary").textContent, "Some data could not be loaded (5)");
+  run("state.account = 'Alice'; renderDashboard(usage); renderErrors()");
+  assert.deepEqual(messages(), ["HTTP 500", "c failed", "d failed", "denied"]);
+  run("state.account = ''; state.instance = 'c'; renderDashboard(usage); renderErrors()");
+  assert.deepEqual(messages(), ["c failed", "denied"]);
   run("state.dashboardErrors = []; renderErrors()");
-  assert.equal(element("errors-alert").hidden, true);
+  assert.equal(element("errors").hidden, true);
 });
 
 test("an empty account list explains discovery unless data sources failed", () => {
@@ -955,18 +1027,15 @@ test("an empty account list explains discovery unless data sources failed", () =
   run("renderDashboard({github_accounts:[]})");
   assert.ok(element("accounts").innerHTML.includes("Configure endpoints"));
   run("state.dashboardErrors = [{target:'a',operation:'usage',message:'x'}]; renderDashboard({github_accounts:[]})");
-  assert.ok(element("accounts").innerHTML.includes("GitHub quotas unavailable."));
+  assert.ok(element("accounts").innerHTML.includes("Accounts are unavailable."));
 });
 
-test("snapshot status and telemetry badges use dashboard metadata", () => {
+test("the last update shows a time and adds the date for older data", () => {
   const { run, element } = app();
-  run(`renderDashboard({meta:{ snapshot_at_ms: Date.now(), sync_interval_ms: 600000, telemetry_source: 'dashboard_sqlite', timezone: 'Asia/Shanghai' }})`);
-  assert.match(element("snapshot-status").textContent, /^Snapshot \d\d:\d\d:\d\d · Auto-sync 10m$/);
-  assert.equal(element("telemetry-source").textContent, "Dashboard SQLite Archive");
-  assert.equal(element("telemetry-timezone").textContent, "TZ Asia/Shanghai");
-  run("renderDashboard({meta:{telemetry_source:'proxy_snapshot'}})");
-  assert.equal(element("snapshot-status").textContent, "Snapshot unavailable · Auto-sync off");
-  assert.equal(element("telemetry-source").textContent, "Proxy Local DB");
+  const updated = (value) => { run(`renderDashboard({meta:{snapshot_at_ms:${value}}})`); return element("updated").textContent; };
+  assert.match(updated(Date.now()), /^Updated \d\d:\d\d$/);
+  assert.match(updated(new Date(2020, 0, 2, 3, 4).getTime()), /^Updated Jan 2, 2020, 03:04$/);
+  assert.equal(updated("undefined"), "");
 });
 
 test("theme button cycles auto, light, and dark, and the head script restores the choice on reload", () => {
@@ -1002,81 +1071,101 @@ test("a conflicting bookmark resets to All and preserves the period", () => {
   const { calls, fetch } = controllableFetch();
   const { element, historyCalls } = app("http://localhost/copilot/?account=&instance=Proxy-A&period=today", fetch);
   assert.deepEqual(historyCalls, [["replace", "http://localhost/copilot/?period=today"]]);
-  assert.deepEqual(calls, ["GET dashboard period=today"]);
+  assert.deepEqual(calls, ["GET dashboard period=today", "GET dashboard period=last_7_days"]);
   assert.equal(element("scope").value, "");
   assert.equal(element("period").value, "today");
 });
 
-test("multi-instance accounts show the instance picker and drill down to live telemetry", async () => {
+test("an account served by several endpoints combines them and lets request events switch between them", async () => {
   const { fetch, calls } = controllableFetch([{ login: "Alice", instances: ["Proxy One", "proxy:two"] }], [{ id: "model-a" }]);
   const { element, location } = app("http://localhost/?account=Alice&period=this_week", fetch);
   await new Promise(setImmediate);
-  assert.equal(element("instances-section").hidden, false);
-  assert.equal(element("live-selector").hidden, false);
-  assert.equal(element("events-section").hidden, true);
-  assert.match(element("live-selector").innerHTML, /\?instance=Proxy\+One&amp;period=this_week/);
-  assert.deepEqual(element("scope").children.slice(1).map((group) => group.label), ["GitHub Accounts", "Proxy Instances"]);
-  assert.deepEqual(calls, ["GET dashboard period=this_week&account=Alice"]);
-  const pill = element("test-instance-pill");
-  pill.dataset = { scopeKind: "instance", scopeValue: "proxy:two" };
-  assert.equal(element("content").dispatch("click", { target: pill }).defaultPrevented, true);
-  await new Promise(setImmediate);
-  assert.equal(location.search, "?instance=proxy%3Atwo&period=this_week");
-  assert.equal(element("instances-section").hidden, true);
-  assert.equal(element("live-selector").hidden, true);
-  assert.equal(element("events-section").hidden, false);
-  assert.equal(element("events-period").textContent, "Period: This week");
+  const source = element("events-source");
+  assert.equal(source.hidden, false);
+  assert.deepEqual(source.options.map((option) => option.value), ["Proxy One", "proxy:two"]);
   assert.match(element("supported-models").innerHTML, /model-a/);
-  assert.deepEqual(calls.slice(-2), [
-    "GET dashboard period=this_week&instance=proxy%3Atwo",
-    "GET events instance=proxy%3Atwo&period=this_week&page=1&page_size=20",
-  ]);
+  assert.match(element("events").innerHTML, /Proxy One-p1/);
   element("next").dispatch("click");
   await new Promise(setImmediate);
-  element("reload-events").dispatch("click");
+  source.value = "proxy:two";
+  source.dispatch("change");
+  assert.match(element("events").innerHTML, /Loading events…/);
   await new Promise(setImmediate);
-  assert.deepEqual(calls.slice(-2), [
-    "GET events instance=proxy%3Atwo&period=this_week&page=2&page_size=20",
+  assert.match(element("events").innerHTML, /proxy:two-p1/);
+  element("refresh").dispatch("click");
+  await new Promise(setImmediate);
+  assert.equal(source.value, "proxy:two");
+  assert.equal(location.search, "?account=Alice&period=this_week");
+  assert.deepEqual(calls, [
+    "GET dashboard period=this_week&account=Alice",
+    "GET events instance=Proxy+One&period=this_week&page=1&page_size=20",
+    "GET events instance=Proxy+One&period=this_week&page=2&page_size=20",
+    "GET events instance=proxy%3Atwo&period=this_week&page=1&page_size=20",
+    "POST sync account=Alice",
+    "GET dashboard period=this_week&account=Alice",
     "GET events instance=proxy%3Atwo&period=this_week&page=1&page_size=20",
   ]);
 });
 
-test("the quota domain stays separate from period controls and unavailable proxies remain selectable", () => {
+test("endpoints that cannot report a GitHub account stay listed and selectable", () => {
   const { run, element } = app();
-  assert.doesNotMatch(indexHTML.match(/<form id="controls"[\s\S]*?<\/form>/)[0], /id="period"/);
-  assert.match(indexHTML, /Official GitHub Quotas[\s\S]*?GitHub API[\s\S]*?Billing cycle · Not affected by period filter/);
-  assert.match(indexHTML, /Proxy Local Telemetry[\s\S]*?id="period"[\s\S]*?Live from Proxy/);
-  run(`const proxies = [{ name: 'Offline', reachable: false, active_login: null, totals: null },
-    { name: 'Proxy only', reachable: true, active_login: null, totals: { total_tokens: 42 } }];
-    renderDashboard({ proxy_instances: proxies, telemetry: { totals: proxies[1].totals } });`);
-  assert.match(element("instances").innerHTML, /data-scope-value="Offline">Offline<\/a><\/td><td><span class="badge unavailable">Unavailable/);
-  assert.match(element("instances").innerHTML, /data-scope-value="Proxy only"/);
-  run(`state.instance = 'Proxy only'; renderDashboard({ proxy_instances: proxies, telemetry: { totals: proxies[1].totals },
-    scope: { kind: 'instance', live_instance: 'Proxy only' }, proxy_models: [{ id: 'model-local' }] });`);
-  assert.match(element("identity").innerHTML, /GitHub quotas unavailable/);
+  run(`const usage = { github_accounts: [{login:'Alice',instances:['a']}], proxy_instances: [
+      { name: 'a', active_login: 'Alice' }, { name: 'Offline', active_login: null, totals: null }, { name: 'Unlinked', active_login: null, totals: { total_tokens: 42 } }
+    ], telemetry: { totals: { total_tokens: 42 } }, proxy_models: [{ id: 'model-local' }] };
+    renderDashboard(usage);`);
+  assert.match(element("accounts").innerHTML, /data-scope-kind="instance" data-scope-value="Offline">Offline<\/a><span class="cell-note">Quota unavailable/);
+  assert.match(element("accounts").innerHTML, /data-scope-value="Unlinked".*?<td class="number">42<\/td>/);
+  assert.deepEqual(element("scope").options.map((option) => option.value), ["", "account:Alice", "instance:Offline", "instance:Unlinked"]);
+  run("state.instance = 'Unlinked'; renderDashboard(usage);");
+  assert.match(element("identity").innerHTML, /GitHub quota is unavailable/);
   assert.match(element("metrics").innerHTML, /42/);
   assert.match(element("supported-models").innerHTML, /model-local/);
   assert.equal(element("events-section").hidden, false);
+  assert.equal(element("events-source").hidden, true);
+  run("usage.github_accounts[0].instances.push('a2'); state.instance = 'a'; renderDashboard(usage);");
+  assert.match(element("identity").innerHTML, /data-login="Alice"/);
+  assert.deepEqual(element("events-source").options.map((option) => option.value), ["a"]);
+  assert.equal(run("state.liveInstance"), "a");
 });
 
-test("events display provider or source and explain mismatches against the live instance", () => {
+test("text from the API and the URL is escaped wherever it is rendered", () => {
+  const { run, element } = app();
+  const evil = `<img src=x onerror="alert(1)">`;
+  const usage = {
+    github_accounts: [{ login: evil, copilot_plan: evil, quota_reset_date: evil, instances: ["a"] }],
+    proxy_instances: [{ name: "a", active_login: evil }, { name: evil, active_login: null }],
+    proxy_models: [{ id: evil, owned_by: evil }, { id: "b", owned_by: "c" }],
+    telemetry: { totals: { costs: [{ currency: evil, total_cost_nanos: 1 }] }, by_model: [{ model: evil, total_tokens: 1 }], days: [{ date: evil, totals: { total_tokens: 1 } }] },
+  };
+  const event = Object.fromEntries(["model", "source", "endpoint", "created_at_utc", "request_outcome"].map((key) => [key, evil]));
+  const escaped = (...ids) => {
+    for (const id of ids) {
+      assert.ok(element(id).innerHTML.includes("&lt;img"), id);
+      assert.doesNotMatch(element(id).innerHTML, /<img|onerror="/, id);
+    }
+  };
+  run(`const usage = ${JSON.stringify(usage)}; state.dashboardErrors = ${JSON.stringify([{ target: evil, operation: evil, message: evil }])};
+    renderDashboard(usage); renderErrors(); renderEvents(${JSON.stringify({ page: 1, total_pages: 1, total: 1, items: [event] })})`);
+  escaped("accounts", "metrics", "trend", "models", "errors-list", "events");
+  assert.doesNotMatch(run("trendTooltip(chartDays[0])"), /<img/);
+  run("state.account = usage.github_accounts[0].login; renderDashboard(usage)");
+  escaped("identity", "supported-models");
+  run("state.account = usage.github_accounts[0].login + ' from the URL'; renderDashboard(null)");
+  escaped("identity");
+});
+
+test("events display provider or source and explain counts that differ from the summary", () => {
   const { run, element } = app();
   run(`const events = { page: 1, total_pages: 1, total: 3, items: [
     { provider_name: 'Third Party', source: 'ignored' }, { provider_name: '', source: 'CLI' }, {}
   ] };
-  liveTotals = { request_count: 5 };
-  renderEvents(events, { fetched_at_ms: Date.now() });`);
-  assert.match(element("events").innerHTML, /scope="col">Source<\/th>/);
-  assert.match(element("events").innerHTML, /<td>Third Party<\/td>/);
-  assert.match(element("events").innerHTML, /<td>CLI<\/td>/);
+  state.liveInstance = 'a'; liveRequests.set('a', 5); renderEvents(events);`);
+  assert.match(element("events").innerHTML, /<td class="text">Third Party<\/td>/);
+  assert.match(element("events").innerHTML, /<td class="text">CLI<\/td>/);
   assert.doesNotMatch(element("events").innerHTML, /ignored/);
-  assert.match(element("events-fetched").textContent, /^Fetched \d\d:\d\d:\d\d$/);
-  assert.equal(element("events-mismatch").hidden, false);
-  assert.match(element("events-mismatch").textContent, /3 requests.*5.*pruned/);
-  run("liveTotals.request_count = 2; renderEvents(events)");
-  assert.match(element("events-mismatch").textContent, /snapshot may lag.*Refresh/);
-  run("liveTotals.request_count = 3; renderEvents(events)");
-  assert.equal(element("events-mismatch").hidden, true);
-  run("liveTotals = null; renderEvents(events)");
-  assert.equal(element("events-mismatch").hidden, true);
+  const note = (counted) => { run(`liveRequests.set('a', ${counted}); renderEvents(events)`); return element("events-note").textContent; };
+  assert.equal(note(5), "3 requests · older requests are no longer listed");
+  assert.equal(note(2), "3 requests · 1 since the last update");
+  assert.equal(note(3), "3 requests");
+  assert.equal(note(null), "3 requests");
 });

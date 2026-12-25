@@ -3,31 +3,38 @@ const appBaseURL = new URL(".", document.baseURI);
 const escapeHTML = (value) => String(value ?? "—").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const numeric = (value) => typeof value === "number" && Number.isFinite(value);
 const number = (value) => numeric(value) ? value.toLocaleString("en-US", { maximumFractionDigits: 3 }) : "—";
-const percent = (value) => value.toLocaleString("en-US", { maximumFractionDigits: 1 });
+const percent = (value) => value > 0 && value < 0.05 ? "<0.1" : value.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
-function tokens(value) {
-  return numeric(value) ? escapeHTML(compact.format(value)) : "—";
-}
-const empty = (message = "—") => `<p class="empty">${escapeHTML(message)}</p>`;
+const axis = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const tokens = (value) => numeric(value) ? compact.format(value) : "—";
+const empty = (message) => `<p class="empty">${escapeHTML(message)}</p>`;
+const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#icon-${name}"/></svg>`;
 const periods = { today: "Today", this_week: "This week", last_7_days: "Last 7 days", this_month: "This month", last_30_days: "Last 30 days", lifetime: "Lifetime" };
 const defaultPeriod = "last_30_days";
-const timeZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
 const themeKey = "copilot-api-dashboard:theme";
 const themeNames = { auto: "Auto", light: "Light", dark: "Dark" };
 const themes = Object.keys(themeNames);
+// Families drawn in their brand color, matched by model name. Every other model shares the neutral color.
+const modelFamilies = [
+  { id: "gpt", name: "GPT", pattern: /^(gpt-|codex-|o\d)/i },
+  { id: "claude", name: "Claude", pattern: /^claude-/i },
+  { id: "gemini", name: "Gemini", pattern: /^gemini-/i },
+];
+const otherFamily = { id: "other", name: "Other" };
 const state = { account: "", instance: "", liveInstance: null, period: defaultPeriod, page: 1, totalPages: 1, dashboardErrors: [], eventErrors: [], showAccountNames: false, supportedModelsOpen: true, supportedModelsQuery: "" };
 let dashboardController;
 let eventsController;
 let refreshID = 0;
 let chartDays = null;
 let accountLabels = new Map();
-let liveTotals = null;
+let unrelatedTargets = new Set();
+let liveRequests = new Map();
 let shownEvents = "";
 let currentSupportedModels = null;
-let lastModelInstance = "";
+let supportedModelsScope = "";
 const copyTimers = new WeakMap();
 const tableViews = new Map();
-const sorts = { accounts: { column: 3, direction: -1 }, instances: { column: 0, direction: 1 }, models: { column: 6, direction: -1 }, days: { column: 0, direction: 1 } };
+const sorts = { accounts: { column: 3, direction: -1 }, models: { column: 1, direction: -1 }, days: { column: 0, direction: 1 } };
 
 function cacheHitRate(usage) {
   const counts = [usage?.input_tokens, usage?.cache_read_input_tokens, usage?.cache_creation_input_tokens];
@@ -38,7 +45,7 @@ function cacheHitRate(usage) {
 
 function cacheHitRateText(usage) {
   const rate = cacheHitRate(usage);
-  return rate === null ? "—" : `${percent(rate)}%`;
+  return rate === null ? "—" : `${escapeHTML(percent(rate))}%`;
 }
 
 function duration(value) {
@@ -46,12 +53,38 @@ function duration(value) {
   return value < 1000 ? `${value.toFixed(0)} ms` : `${(value / 1000).toFixed(2)} s`;
 }
 
+function dateText(value, options) {
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isNaN(date.getTime()) ? String(value ?? "") : date.toLocaleDateString("en-US", { timeZone: "UTC", ...options });
+}
+
+function timeText(timestamp, options) {
+  const date = new Date(numeric(timestamp) ? timestamp : NaN);
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date();
+  const day = date.toDateString() === now.toDateString() ? {} : { month: "short", day: "numeric", ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) };
+  return date.toLocaleString("en-US", { ...day, hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...options });
+}
+
+function planText(plan) {
+  return plan ? plan.split("_").map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ") : "—";
+}
+
 function requestOutcome(value) {
   switch (value) {
-    case "completed": return "Completed";
-    case "cancelled": return '<span class="outcome outcome-cancelled">Cancelled</span>';
-    case "error": return '<span class="outcome outcome-error">Error</span>';
+    case "completed": return '<span class="outcome">Completed</span>';
+    case "cancelled": return '<span class="outcome warning">Cancelled</span>';
+    case "error": return '<span class="outcome exhausted">Error</span>';
     default: return "—";
+  }
+}
+
+function amountText(currency, amount, maximumFractionDigits) {
+  const digits = { minimumFractionDigits: 2, maximumFractionDigits };
+  try {
+    return amount.toLocaleString("en-US", { style: "currency", currency, ...digits });
+  } catch {
+    return `${currency} ${amount.toLocaleString("en-US", digits)}`;
   }
 }
 
@@ -61,38 +94,68 @@ function money(costs) {
     if (!numeric(cost.total_cost_nanos)) return "—";
     const amount = cost.total_cost_nanos / 1e9;
     const subcent = amount > 0 && amount < 0.01;
-    const display = subcent && amount < 0.000001 ? "<0.000001" : amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: subcent ? 6 : 2 });
-    return `<span class="money">${escapeHTML(`${cost.currency} ${display}`)}</span>`;
+    const display = subcent && amount < 0.000001 ? `<${amountText(cost.currency, 0.000001, 6)}` : amountText(cost.currency, amount, subcent ? 6 : 2);
+    return `<span class="money">${escapeHTML(display)}</span>`;
   }).join("");
 }
 
-function headerCell(label, index, sortID, disabled, className = "", attributes = "") {
-  const sort = sorts[sortID];
-  const active = sort && !disabled && sort.column === index;
-  const content = sort ? `<button type="button" class="sort" data-sort="${sortID}" data-column="${index}"${disabled ? ' disabled title="Cost sorting requires a single currency"' : ""}>${escapeHTML(label)} <span aria-hidden="true">${disabled ? "" : active ? sort.direction === 1 ? "↑" : "↓" : "↕"}</span></button>` : escapeHTML(label);
-  return `<th scope="col"${attributes}${sort ? ` aria-sort="${active ? sort.direction === 1 ? "ascending" : "descending" : "none"}"` : ""}${className ? ` class="${className}"` : ""}>${content}</th>`;
+function costValue(costs) {
+  return costs?.length === 1 && numeric(costs[0].total_cost_nanos) ? costs[0].total_cost_nanos : null;
 }
 
-function table(label, headers, rows, sortID, disabledColumn = -1) {
-  const cells = headers.map((header, index) => headerCell(header, index, sortID, index === disabledColumn, index && !["Model", "Plan", "Endpoint", "Source", "Outcome", "Target", "Operation", "Error", "Reset Date", "Proxy Instances", "Status", "Active Account"].includes(header) ? "number" : "", header === "Outcome" ? ' title="HTTP/body completion. Completed does not certify model success."' : "")).join("");
-  return `<div class="table-scroll"${sortID ? ` data-table="${sortID}"` : ""} tabindex="0" role="region" aria-label="${escapeHTML(`${label} table`)}"><table><caption class="sr-only">${escapeHTML(label)}</caption><thead><tr>${cells}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+// A column pairs its header with the value used for sorting and the markup of its cells.
+const textColumn = (label, value, cell = (item) => escapeHTML(value(item))) => ({ label, value, cell, text: true });
+const numberColumn = (label, value, format = number) => ({ label, value, cell: (item) => format(value(item)) });
+const costColumn = (costs) => ({ label: "Est. cost", costs, value: (item) => costValue(costs(item)), cell: (item) => money(costs(item)) });
+const cacheHitColumn = (usage) => ({ label: "Cache hit", value: (item) => cacheHitRate(usage(item)), cell: (item) => cacheHitRateText(usage(item)) });
+const groupColumns = (group, columns) => columns.map((column) => ({ ...column, group }));
+const tokenColumns = [["Input", "input_tokens"], ["Output", "output_tokens"], ["Cache read", "cache_read_input_tokens"], ["Cache write", "cache_creation_input_tokens"]].map(([label, key]) => numberColumn(label, (item) => item[key], tokens));
+
+function headerCell(column, index, sortID, disabled) {
+  const sort = sorts[sortID], active = sort && !disabled && sort.column === index;
+  const ascending = sort?.direction === 1;
+  const content = sort ? `<button type="button" class="sort" data-sort="${sortID}" data-column="${index}"${disabled ? ' disabled title="Cost sorting requires a single currency"' : ""}>${escapeHTML(column.label)}<span aria-hidden="true">${active ? ascending ? "↑" : "↓" : "↕"}</span></button>` : escapeHTML(column.label);
+  return `<th scope="col"${column.text ? "" : ' class="number"'}${column.title ? ` title="${escapeHTML(column.title)}"` : ""}${sort ? ` aria-sort="${active ? ascending ? "ascending" : "descending" : "none"}"` : ""}>${content}</th>`;
 }
 
-function sortableTable(id, label, headers, items, getters, renderRow, costColumn) {
-  const currencies = costColumn && new Set(items.flatMap((item) => (costColumn.costs(item) ?? []).map((cost) => cost.currency)));
-  const disabledColumn = currencies && currencies.size !== 1 ? costColumn.index : -1;
-  if (sorts[id].column === disabledColumn) sorts[id] = { column: 0, direction: 1 };
+// Neighboring columns of one group share a header above them.
+function groupHeader(columns) {
+  const groups = [];
+  for (const { group } of columns) {
+    if (groups.length && groups.at(-1).group === group) groups.at(-1).span++;
+    else groups.push({ group, span: 1 });
+  }
+  if (groups.length < 2) return { colgroups: "", row: "" };
+  return {
+    colgroups: groups.map(({ span }) => `<colgroup span="${span}"></colgroup>`).join(""),
+    row: `<tr>${groups.map(({ group, span }) => group ? `<th scope="colgroup" colspan="${span}"><span class="column-group">${group}</span></th>` : "<td></td>".repeat(span)).join("")}</tr>`,
+  };
+}
+
+function table(label, columns, items, sortID, disabledColumn = -1) {
+  const groups = groupHeader(columns);
+  const head = columns.map((column, index) => headerCell(column, index, sortID, index === disabledColumn)).join("");
+  const rows = items.map((item) => `<tr>${columns.map((column, index) => index
+    ? `<td class="${column.text ? "text" : "number"}">${column.cell(item)}</td>`
+    : `<th scope="row" class="text">${column.cell(item)}</th>`).join("")}</tr>`).join("");
+  return `<div class="table-scroll"${sortID ? ` data-table="${sortID}"` : ""} tabindex="0" role="region" aria-label="${escapeHTML(`${label} table`)}"><table><caption class="sr-only">${escapeHTML(label)}</caption>${groups.colgroups}<thead>${groups.row}<tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function sortableTable(id, label, columns, items) {
+  const cost = columns.findIndex((column) => column.costs);
+  const currencies = new Set(cost < 0 ? [] : items.flatMap((item) => (columns[cost].costs(item) ?? []).map((value) => value.currency)));
+  const disabledColumn = currencies.size === 1 ? -1 : cost;
+  if (disabledColumn >= 0 && sorts[id].column === disabledColumn) sorts[id] = { column: 0, direction: 1 };
   const view = () => {
-    const sort = sorts[id];
-    const column = sort.column;
-    const missing = (value) => value == null || (typeof value === "number" && Number.isNaN(value));
+    const sort = sorts[id], value = columns[sort.column].value, name = columns[0].value;
+    const missing = (entry) => entry == null || (typeof entry === "number" && Number.isNaN(entry));
     const compare = (a, b) => typeof a === "string" ? a.localeCompare(b, "en", { sensitivity: "base" }) : a === b ? 0 : a < b ? -1 : 1;
     const sorted = [...items].sort((a, b) => {
-      const av = getters[column](a), bv = getters[column](b);
-      if (missing(av) || missing(bv)) return Number(missing(av)) - Number(missing(bv)) || compare(getters[0](a), getters[0](b));
-      return compare(av, bv) * sort.direction || compare(getters[0](a), getters[0](b));
+      const av = value(a), bv = value(b);
+      if (missing(av) || missing(bv)) return Number(missing(av)) - Number(missing(bv)) || compare(name(a), name(b));
+      return compare(av, bv) * sort.direction || compare(name(a), name(b));
     });
-    return table(label, headers, sorted.map(renderRow), id, disabledColumn);
+    return table(label, columns, sorted, id, disabledColumn);
   };
   tableViews.set(id, view);
   return view();
@@ -114,10 +177,6 @@ function redrawTable(id) {
     else if (href) target = [...replacement.querySelectorAll("a[data-scope-kind]")].find((link) => link.href === href) ?? target;
     target.focus({ preventScroll: true });
   }
-}
-
-function costValue(costs) {
-  return costs?.length === 1 && numeric(costs[0].total_cost_nanos) ? costs[0].total_cost_nanos : null;
 }
 
 function validMeteredQuota(quota) {
@@ -145,10 +204,6 @@ function usedPercentValue(quota) {
   return numeric(quota.percent_remaining) ? 100 - Math.min(100, Math.max(0, quota.percent_remaining)) : null;
 }
 
-function metric(label, value, note = "") {
-  return `<article class="metric"><div class="metric-label">${escapeHTML(label)}</div><div class="metric-value">${value}</div>${note ? `<p class="metric-note muted">${note}</p>` : ""}</article>`;
-}
-
 function quotaUsed(quota) {
   return number(usedValue(quota));
 }
@@ -168,111 +223,109 @@ function usageLevel(usedPercent) {
   return rounded >= 100 ? "exhausted" : rounded >= 90 ? "warning" : "";
 }
 
+function meter(value, label) {
+  return `<progress value="${Math.min(100, Math.max(0, value))}" max="100" aria-label="${escapeHTML(label)}"></progress>`;
+}
+
+function meterCell(value, suffix, className = "") {
+  if (!numeric(value)) return "—";
+  const display = `${percent(value)}%`;
+  return `<span class="meter-cell${className ? ` ${className}` : ""}">${meter(value, `${display} ${suffix}`)}<span>${escapeHTML(display)}</span></span>`;
+}
+
 function quotaUsage(quota) {
-  if (quota?.unlimited === true) return '<span class="unlimited">Unlimited</span>';
+  if (quota?.unlimited === true) return "Unlimited";
   const usedPercent = usedPercentValue(quota);
-  if (!numeric(usedPercent)) return "—";
-  const rounded = Math.round(usedPercent * 10) / 10;
-  const display = `${percent(rounded)}%`;
-  const progress = Math.min(100, Math.max(0, rounded));
-  const level = usageLevel(rounded);
-  return `<span class="quota-usage${level ? ` ${level}` : ""}"><progress value="${progress}" max="100" aria-label="${display} used"></progress><span class="quota-usage-value">${display}</span></span>`;
+  return numeric(usedPercent) ? meterCell(usedPercent, "used", usageLevel(usedPercent)) : "—";
+}
+
+function stat(label, value, notes = [], bar = "", level = "") {
+  return `<div class="card stat${level ? ` ${level}` : ""}"><dt>${escapeHTML(label)}</dt><dd class="stat-value">${value}</dd>${bar ? `<dd>${bar}</dd>` : ""}${notes.length ? `<dd class="stat-notes">${notes.map((note) => `<span>${note}</span>`).join("")}</dd>` : ""}</div>`;
+}
+
+function quotaStat(label, quota) {
+  const used = usedValue(quota), usedPercent = usedPercentValue(quota), remaining = remainingValue(quota);
+  if (quota?.unlimited === true) return stat(label, "Unlimited", numeric(used) ? [`${number(used)} used`] : []);
+  const notes = [];
+  if (numeric(used)) notes.push(`${number(used)} of ${quotaTotal(quota)} used`);
+  if (numeric(remaining)) notes.push(`${number(remaining)} remaining`);
+  if (!numeric(usedPercent)) return stat(label, "—", notes.length ? notes : ["Not available"]);
+  const display = `${percent(usedPercent)}%`;
+  return stat(label, `${escapeHTML(display)}<small>used</small>`, notes, meter(usedPercent, `${label}: ${display} used`), usageLevel(usedPercent));
 }
 
 function renderQuotas(account) {
-  $("quotas").innerHTML = [["premium_interactions", "Premium interactions"], ["chat", "Chat"], ["completions", "Completions"]].map(([key, label]) => {
-    const q = account?.quota_snapshots?.[key];
-    if (q?.unlimited === true) {
-      return `<article class="quota"><div class="quota-top"><h3>${label}</h3><span class="unlimited">Unlimited</span></div>${numeric(usedValue(q)) ? `<div class="quota-values"><span>${quotaUsed(q)} used</span></div>` : ""}</article>`;
-    }
-    const usedPercent = usedPercentValue(q);
-    const level = numeric(usedPercent) ? usageLevel(usedPercent) : "";
-    return `<article class="quota"><div class="quota-top"><h3>${label}</h3><span class="${level || "muted"}">${numeric(usedPercent) ? `${percent(usedPercent)}% used` : "—"}</span></div>
-      ${numeric(usedPercent) ? `<progress${level ? ` class="${level}"` : ""} value="${Math.min(100, Math.max(0, usedPercent))}" max="100" aria-label="${label}: ${percent(usedPercent)}% used"></progress>` : empty()}
-      <div class="quota-values"><span>${quotaUsed(q)} used / ${quotaTotal(q)}</span><span>${quotaRemaining(q)} remaining</span></div></article>`;
-  }).join("");
+  return `<dl class="stats quotas">${[["premium_interactions", "Premium interactions"], ["chat", "Chat"], ["completions", "Completions"]].map(([key, label]) => quotaStat(label, account.quota_snapshots?.[key])).join("")}</dl>`;
 }
 
 function renderMetrics(totals) {
-  const scoped = Boolean(state.account || state.instance);
-  $("metrics").classList.toggle("single", scoped);
-  const split = [["Input tokens", "In", totals?.input_tokens], ["Output tokens", "Out", totals?.output_tokens],
-    ["Cache read", "Cache R", totals?.cache_read_input_tokens], ["Cache creation", "Cache W", totals?.cache_creation_input_tokens]];
-  const detail = !scoped && totals ? split.map(([, label, value]) => `${label} ${tokens(value)}`).join(" · ") : "";
-  const values = [metric("Total tokens", tokens(totals?.total_tokens), detail), metric("Proxy requests", number(totals?.request_count)),
-    metric("Est. API cost", money(totals?.costs), "Estimated from proxy pricing config."), metric("Cache hit rate", cacheHitRateText(totals))];
-  if (scoped) values.push(...split.map(([label, , value]) => metric(label, tokens(value))));
-  $("metrics").innerHTML = values.join("");
+  const split = (parts) => totals ? parts.map(([label, value]) => `${label} ${tokens(value)}`) : [];
+  $("metrics").innerHTML = [
+    stat("Total tokens", tokens(totals?.total_tokens), split([["Input", totals?.input_tokens], ["Output", totals?.output_tokens]])),
+    stat("Requests", number(totals?.request_count)),
+    stat("Est. cost", money(totals?.costs), totals?.costs?.length ? ["Based on API pricing, not a bill"] : []),
+    stat("Cache hit rate", cacheHitRateText(totals), split([["Read", totals?.cache_read_input_tokens], ["Write", totals?.cache_creation_input_tokens]])),
+  ].join("");
+}
+
+function modelFamily(model) {
+  const name = model.slice(model.lastIndexOf("/") + 1);
+  return modelFamilies.find(({ pattern }) => pattern.test(name)) ?? otherFamily;
+}
+
+function familyDot(family) {
+  return `<i class="dot family-${family.id}" aria-hidden="true"></i>`;
+}
+
+// The order is fixed so that every view stacks and lists the families alike.
+function dayFamilies(day) {
+  const totals = new Map();
+  let rest = numeric(day.totals?.total_tokens) ? day.totals.total_tokens : 0;
+  for (const model of day.by_model ?? []) {
+    const family = modelFamily(model.model);
+    if (family === otherFamily || !numeric(model.total_tokens)) continue;
+    totals.set(family, (totals.get(family) ?? 0) + model.total_tokens);
+    rest -= model.total_tokens;
+  }
+  if (rest > 0) totals.set(otherFamily, rest);
+  return [...modelFamilies, otherFamily].filter((family) => totals.get(family) > 0).map((family) => ({ family, value: totals.get(family) }));
 }
 
 function trendTooltip(day) {
-  if (day.recorded === false) return `<strong>${escapeHTML(day.date)}</strong><span class="chart-tooltip-empty">No recorded usage</span>`;
-  return `<strong>${escapeHTML(day.date)}</strong><dl><div><dt>Total tokens</dt><dd>${tokens(day.totals?.total_tokens)}</dd></div><div><dt>Proxy Requests</dt><dd>${number(day.totals?.request_count)}</dd></div><div><dt>Est. API Cost</dt><dd>${money(day.totals?.costs)}</dd></div></dl>`;
+  const title = `<strong>${escapeHTML(dateText(day.date, { weekday: "short", month: "short", day: "numeric", year: "numeric" }))}</strong>`;
+  if (day.recorded === false) return `${title}<p class="muted">No recorded usage</p>`;
+  const row = (label, value) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
+  return `${title}<dl>${row("Total tokens", tokens(day.totals?.total_tokens))}${dayFamilies(day).map(({ family, value }) => row(`${familyDot(family)}${family.name}`, tokens(value))).join("")}</dl><dl class="tooltip-rest">${row("Requests", number(day.totals?.request_count))}${row("Est. cost", money(day.totals?.costs))}</dl>`;
 }
 
 function trendIndexAt(position, start, end, count) {
   if (count <= 1 || end <= start) return 0;
-  return Math.round((Math.min(end, Math.max(start, position)) - start) / (end - start) * (count - 1));
+  return Math.min(count - 1, Math.max(0, Math.floor((position - start) / (end - start) * count)));
 }
 
-function setupTrendInteraction(days, geometry) {
+function setupTrendInteraction(days, { width, left, right, band, barWidth }) {
   const plot = $("trend").querySelector(".chart-plot");
   if (!plot) return;
-  const svg = plot.querySelector("svg"), hitArea = plot.querySelector(".chart-hit-area"), guide = plot.querySelector(".chart-guide"), active = plot.querySelector(".chart-active"), tooltip = plot.querySelector(".chart-tooltip");
-  const { width, height, left, right, x, y, values } = geometry;
+  const svg = plot.querySelector("svg"), hitArea = plot.querySelector(".chart-hit-area"), cursor = plot.querySelector(".chart-cursor"), tooltip = plot.querySelector(".chart-tooltip");
   let selected = -1;
 
   const hide = (reset = false) => {
     if (reset) selected = -1;
-    guide.hidden = true;
-    active.hidden = true;
+    cursor.setAttribute("visibility", "hidden");
     tooltip.hidden = true;
   };
   const show = (index) => {
-    if (index < 0 || index >= days.length) return;
     if (index === selected && !tooltip.hidden) return;
     selected = index;
-    const pointX = x(index), pointY = y(values[index]);
-    guide.setAttribute("x1", pointX);
-    guide.setAttribute("x2", pointX);
-    active.setAttribute("cx", pointX);
-    active.setAttribute("cy", pointY);
-    guide.hidden = false;
-    active.hidden = false;
+    cursor.setAttribute("x", left + band * index);
+    cursor.setAttribute("visibility", "visible");
     tooltip.innerHTML = trendTooltip(days[index]);
     tooltip.hidden = false;
-
-    const bounds = svg.getBoundingClientRect(), plotBounds = plot.getBoundingClientRect();
-    const scale = Math.min(bounds.width / width, bounds.height / height);
-    const offsetX = (bounds.width - width * scale) / 2, offsetY = (bounds.height - height * scale) / 2;
-    const tooltipWidth = tooltip.offsetWidth, tooltipHeight = tooltip.offsetHeight;
-    const screenX = bounds.left - plotBounds.left + offsetX + pointX * scale;
-    const screenY = bounds.top - plotBounds.top + offsetY + pointY * scale;
-    const inset = 8, gap = 12;
-    const minLeft = inset, maxLeft = Math.max(minLeft, plotBounds.width - tooltipWidth - inset);
-    const minTop = inset, maxTop = Math.max(minTop, plotBounds.height - tooltipHeight - inset);
-    const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
-    let tooltipLeft = clamp(screenX - tooltipWidth / 2, minLeft, maxLeft);
-    let tooltipTop;
-    const above = screenY - tooltipHeight - gap, below = screenY + gap;
-    if (above >= minTop) tooltipTop = above;
-    else if (below <= maxTop) tooltipTop = below;
-    else {
-      const besideLeft = screenX - tooltipWidth - gap, besideRight = screenX + gap;
-      if (besideLeft >= minLeft) tooltipLeft = besideLeft;
-      else if (besideRight <= maxLeft) tooltipLeft = besideRight;
-      tooltipTop = clamp(screenY - tooltipHeight / 2, minTop, maxTop);
-    }
-    tooltip.style.left = `${tooltipLeft}px`;
-    tooltip.style.top = `${tooltipTop}px`;
+    const center = left + band * (index + 0.5), reach = barWidth / 2 + 12, tooltipWidth = tooltip.offsetWidth;
+    const beside = center + reach + tooltipWidth <= width ? center + reach : center - reach - tooltipWidth;
+    tooltip.style.left = `${Math.max(0, Math.min(beside, width - tooltipWidth))}px`;
   };
-  const showAtPointer = (event) => {
-    const bounds = svg.getBoundingClientRect();
-    const scale = Math.min(bounds.width / width, bounds.height / height);
-    const offsetX = (bounds.width - width * scale) / 2;
-    const position = (event.clientX - bounds.left - offsetX) / scale;
-    show(trendIndexAt(position, left, width - right, days.length));
-  };
+  const showAtPointer = (event) => show(trendIndexAt(event.clientX - svg.getBoundingClientRect().left, left, width - right, days.length));
 
   hitArea.addEventListener("pointermove", showAtPointer);
   hitArea.addEventListener("pointerdown", (event) => {
@@ -297,81 +350,119 @@ function setupTrendInteraction(days, geometry) {
   });
 }
 
+function chartScale(max) {
+  const rough = max / 4, power = 10 ** Math.floor(Math.log10(rough));
+  const step = Math.max(1, [1, 2, 2.5, 5, 10].find((factor) => factor * power >= rough) * power);
+  return { step, top: Math.ceil(max / step) * step };
+}
+
+function chartBar(family, x, y, width, height, rounded) {
+  const radius = rounded ? Math.min(2, width / 4, height) : 0;
+  return `<path class="family-${family.id}" d="M${x} ${y + height}V${y + radius}q0 ${-radius} ${radius} ${-radius}H${x + width - radius}q${radius} 0 ${radius} ${radius}V${y + height}z"/>`;
+}
+
+function trendChart(days, values, width) {
+  const height = 260, left = 46, right = 2, top = 10, bottom = 28;
+  const { step, top: max } = chartScale(Math.max(1, ...values));
+  const band = (width - left - right) / days.length, barWidth = Math.max(1, Math.min(44, band * 0.7));
+  const y = (value) => top + (1 - value / max) * (height - top - bottom);
+  const ticks = Array.from({ length: Math.round(max / step) + 1 }, (_, index) => index * step)
+    .map((value) => `<line class="grid" x1="${left}" x2="${width - right}" y1="${y(value)}" y2="${y(value)}"/><text x="${left - 10}" y="${y(value) + 4}" text-anchor="end">${escapeHTML(axis.format(value))}</text>`).join("");
+  const years = new Set(days.map((day) => day.date.slice(0, 4))).size > 1;
+  // Without room for evenly spaced labels, only the first and last day are labeled.
+  const slots = Math.floor((width - left) / (years ? 130 : 72));
+  const every = slots > 1 ? Math.ceil(days.length / slots) : Math.max(1, days.length - 1);
+  const labels = days.map((day, index) => {
+    if ((days.length - 1 - index) % every) return "";
+    const edge = index === days.length - 1 && band < (years ? 80 : 44);
+    return `<text x="${edge ? width - right : left + band * (index + 0.5)}" y="${height - 6}" text-anchor="${edge ? "end" : "middle"}">${escapeHTML(dateText(day.date, { month: "short", day: "numeric", ...(years ? { year: "numeric" } : {}) }))}</text>`;
+  }).join("");
+  const bars = days.map((day, index) => {
+    const x = left + band * index + (band - barWidth) / 2, parts = dayFamilies(day);
+    let sum = 0;
+    return `<g class="chart-day">${parts.map(({ family, value }, part) => {
+      const base = y(sum);
+      sum += value;
+      const last = part === parts.length - 1, size = base - y(sum), gap = !last && size > 3 ? 1 : 0;
+      return chartBar(family, x, y(sum) + gap, barWidth, size - gap, last);
+    }).join("")}</g>`;
+  }).join("");
+  const svg = `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Tokens per day by model family. Exact values are available in the daily values table.">${ticks}<rect class="chart-cursor" y="${top}" width="${band}" height="${height - top - bottom}" visibility="hidden"/>${bars}${labels}<rect class="chart-hit-area" x="${left}" y="0" width="${width - left - right}" height="${height}"/></svg>`;
+  return { svg, geometry: { width, left, right, band, barWidth } };
+}
+
 function renderTrend(days) {
   chartDays = days;
-  $("trend-section").hidden = state.period === "today";
-  if (state.period === "today") { $("trend").innerHTML = ""; return; }
-  const expanded = $("trend").querySelector(".chart-details")?.open;
-  if (!Array.isArray(days)) { $("trend").innerHTML = empty(); return; }
-  if (!days.length) { $("trend").innerHTML = empty("No daily usage for this period."); return; }
-  const width = Math.max(280, $("trend").clientWidth - 32), height = 200, left = 50, right = 12, top = 12, bottom = 32;
+  const container = $("trend"), expanded = container.querySelector(".chart-details")?.open;
+  if (!Array.isArray(days)) { container.innerHTML = empty("Usage is unavailable."); return; }
   const values = days.map((day) => numeric(day.totals?.total_tokens) ? day.totals.total_tokens : 0);
-  const max = Math.max(1, ...values);
-  const x = (i) => days.length === 1 ? (width + left - right) / 2 : left + i * (width - left - right) / (days.length - 1);
-  const y = (value) => height - bottom - value / max * (height - top - bottom);
-  const points = values.map((value, i) => `${x(i)},${y(value)}`).join(" ");
-  const ticks = [0, max / 2, max].map((value) => `<line class="grid" x1="${left}" x2="${width - right}" y1="${y(value)}" y2="${y(value)}"/><text x="${left - 10}" y="${y(value) + 4}" text-anchor="end">${escapeHTML(new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value))}</text>`).join("");
-  const labelIndexes = width < 450 ? [0, days.length - 1] : [0, Math.floor((days.length - 1) / 2), days.length - 1];
-  const labels = [...new Set(labelIndexes)].map((i) => `<text x="${x(i)}" y="${height - 7}" text-anchor="${days.length === 1 ? "middle" : i === 0 ? "start" : i === days.length - 1 ? "end" : "middle"}">${escapeHTML(days[i].date)}</text>`).join("");
-  const padded = days.some((day) => day.recorded === false);
-  const dots = days.length <= 31 ? values.map((value, i) => `<circle class="chart-point" cx="${x(i)}" cy="${y(value)}" r="3"/>`).join("") : "";
-  $("trend").innerHTML = `<div class="chart"><div class="chart-plot" tabindex="0" role="group" aria-label="Daily total tokens. Use Left and Right Arrow keys to inspect dates."><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Daily total tokens. Daily breakdown is available in the daily values table.">${ticks}<polygon class="area" points="${x(0)},${y(0)} ${points} ${x(days.length - 1)},${y(0)}"/><polyline class="line" points="${points}"/>${dots}<line class="chart-guide" y1="${top}" y2="${height - bottom}" hidden/><circle class="chart-active" r="5" hidden/>${labels}<rect class="chart-hit-area" x="${left}" y="${top}" width="${width - left - right}" height="${height - top - bottom}"/></svg><div id="trend-tooltip" class="chart-tooltip" role="status" aria-atomic="true" hidden></div></div>${padded ? '<p class="chart-note">Dates without recorded usage are shown as zero.</p>' : ""}</div>
-    <details class="chart-details"${expanded ? " open" : ""}><summary>Daily values</summary>${sortableTable("days", "Daily values", ["Date", "Tokens", "Proxy Requests", "Est. API Cost"], days,
-      [(d) => d.date, (d) => d.totals?.total_tokens, (d) => d.totals?.request_count, (d) => costValue(d.totals?.costs)],
-      (day) => `<tr><td>${escapeHTML(day.date)}${day.recorded === false ? ' <span class="not-recorded">Not recorded</span>' : ""}</td><td class="number">${tokens(day.totals?.total_tokens)}</td><td class="number">${number(day.totals?.request_count)}</td><td class="number">${money(day.totals?.costs)}</td></tr>`, { index: 3, costs: (d) => d.totals?.costs })}</details>`;
-  setupTrendInteraction(days, { width, height, left, right, x, y, values });
+  if (!days.some((day, index) => values[index] || day.totals?.request_count)) { container.innerHTML = empty("No usage in this period."); return; }
+  const { svg, geometry } = trendChart(days, values, Math.max(240, (container.clientWidth || 800) - 40));
+  const used = new Set(days.flatMap(dayFamilies).map(({ family }) => family));
+  const legend = [...modelFamilies, otherFamily].filter((family) => used.has(family)).map((family) => `<li>${familyDot(family)}${family.name}</li>`).join("");
+  container.innerHTML = `<div class="chart${state.period === "today" ? " chart-today" : ""}"><div class="chart-plot" tabindex="0" role="group" aria-label="Daily tokens. Use Left and Right Arrow keys to inspect dates.">${svg}<div class="chart-tooltip" role="status" aria-atomic="true" hidden></div></div><ul class="legend">${legend}</ul></div>
+    <details class="chart-details"${expanded ? " open" : ""}><summary>Daily values</summary>${sortableTable("days", "Daily values", [
+      textColumn("Date", (day) => day.date, (day) => `${escapeHTML(dateText(day.date, { month: "short", day: "numeric", year: "numeric" }))}${day.recorded === false ? '<span class="cell-note">Not recorded</span>' : ""}`),
+      numberColumn("Tokens", (day) => day.totals?.total_tokens, tokens),
+      numberColumn("Requests", (day) => day.totals?.request_count),
+      costColumn((day) => day.totals?.costs),
+    ], days)}</details>`;
+  setupTrendInteraction(days, geometry);
 }
 
 function renderModels(models) {
-  if (!Array.isArray(models)) { $("models").innerHTML = empty(); return; }
-  if (!models.length) { $("models").innerHTML = empty("No model usage for this period."); return; }
-  $("models").innerHTML = sortableTable("models", "Model breakdown", ["Model", "Input", "Output", "Cache read", "Cache creation", "Cache hit rate", "Tokens", "Proxy Requests", "Est. API Cost"], models,
-    [(m) => m.model, ...["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].map((key) => (m) => m[key]), cacheHitRate, (m) => m.total_tokens, (m) => m.request_count, (m) => costValue(m.costs)],
-    (m) => `<tr><td class="text-cell">${escapeHTML(m.model)}</td>${[m.input_tokens, m.output_tokens, m.cache_read_input_tokens, m.cache_creation_input_tokens].map((v) => `<td class="number">${tokens(v)}</td>`).join("")}<td class="number">${cacheHitRateText(m)}</td><td class="number">${tokens(m.total_tokens)}</td><td class="number">${number(m.request_count)}</td><td class="number">${money(m.costs)}</td></tr>`, { index: 8, costs: (m) => m.costs });
+  if (!Array.isArray(models)) { $("models").innerHTML = empty("Usage is unavailable."); return; }
+  if (!models.length) { $("models").innerHTML = empty("No usage in this period."); return; }
+  const total = models.reduce((sum, model) => sum + (numeric(model.total_tokens) ? model.total_tokens : 0), 0);
+  const share = (model) => total > 0 && numeric(model.total_tokens) ? model.total_tokens / total * 100 : null;
+  $("models").innerHTML = sortableTable("models", "Model breakdown", [
+    textColumn("Model", (model) => model.model, (model) => `<span class="model-name">${familyDot(modelFamily(model.model))}${escapeHTML(model.model)}</span>`),
+    numberColumn("Tokens", (model) => model.total_tokens, tokens),
+    { label: "Share", value: share, cell: (model) => meterCell(share(model), "of tokens", `family-${modelFamily(model.model).id}`) },
+    numberColumn("Requests", (model) => model.request_count),
+    costColumn((model) => model.costs),
+    cacheHitColumn((model) => model),
+    ...tokenColumns,
+  ], models);
 }
 
 function updateSupportedModelsToggle() {
   const button = $("supported-models-toggle");
   button.setAttribute("aria-expanded", String(state.supportedModelsOpen));
   button.textContent = state.supportedModelsOpen ? "Hide" : "Show";
-  $("supported-models-body").hidden = !state.supportedModelsOpen;
+  $("supported-models").hidden = !state.supportedModelsOpen;
+  $("supported-models-filter").hidden = !state.supportedModelsOpen || !currentSupportedModels?.length;
 }
 
 function renderSupportedModels(models) {
   currentSupportedModels = Array.isArray(models) ? models : null;
   updateSupportedModelsToggle();
-  const count = $("supported-models-count"), toolbar = $("supported-models-toolbar");
-  const match = $("supported-models-match"), list = $("supported-models");
+  const note = $("supported-models-note"), list = $("supported-models");
   if (!currentSupportedModels) {
-    count.textContent = "Unavailable";
-    toolbar.hidden = true;
-    match.textContent = "";
-    list.innerHTML = empty("Proxy models unavailable.");
+    note.textContent = "";
+    list.innerHTML = empty("Supported models are unavailable.");
     return;
   }
-  count.textContent = `${number(models.length)} ${models.length === 1 ? "model" : "models"}`;
-  if (models.length === 0) {
-    toolbar.hidden = true;
-    match.textContent = "";
-    list.innerHTML = empty("No models reported by this proxy.");
+  const unit = models.length === 1 ? "model" : "models";
+  note.textContent = `${number(models.length)} ${unit}`;
+  if (!models.length) {
+    list.innerHTML = empty("No supported models reported.");
     return;
   }
-  toolbar.hidden = false;
-  const ownerOf = (m) => (m?.owned_by ?? "").trim();
-  const q = state.supportedModelsQuery.trim().toLowerCase();
-  const filtered = models.filter((m) => m.id.toLowerCase().includes(q) || ownerOf(m).toLowerCase().includes(q));
-  match.textContent = q ? `Showing ${number(filtered.length)} of ${number(models.length)}` : "";
-  if (filtered.length === 0) {
-    list.innerHTML = empty("No models match the current filter.");
+  const ownerOf = (model) => (model.owned_by ?? "").trim();
+  const query = state.supportedModelsQuery.trim().toLowerCase();
+  const filtered = models.filter((model) => model.id.toLowerCase().includes(query) || ownerOf(model).toLowerCase().includes(query));
+  if (query) note.textContent = `${number(filtered.length)} of ${number(models.length)} ${unit}`;
+  if (!filtered.length) {
+    list.innerHTML = empty("No models match the filter.");
     return;
   }
-  const grid = (items) => `<div class="model-grid">${items.map((m) => {
-    const id = escapeHTML(m.id);
-    return `<div class="model-card"><code>${id}</code><button type="button" class="copy-model" data-copy-model="${id}" aria-label="Copy ${id}">Copy</button></div>`;
+  const chips = (items) => `<div class="chips">${items.map((model) => {
+    const id = escapeHTML(model.id);
+    return `<button type="button" class="chip" data-copy-model="${id}" aria-label="Copy ${id}" title="Copy ${id}"><code>${id}</code>${icon("copy")}</button>`;
   }).join("")}</div>`;
-  const allOwners = new Set(models.map(ownerOf));
-  if (allOwners.size < 2) {
-    list.innerHTML = grid(filtered);
+  if (new Set(models.map(ownerOf)).size < 2) {
+    list.innerHTML = chips(filtered);
     return;
   }
   const groups = new Map();
@@ -382,7 +473,13 @@ function renderSupportedModels(models) {
   }
   const owners = [...groups.keys()].filter(Boolean).sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }));
   if (groups.has("")) owners.push("");
-  list.innerHTML = owners.map((owner) => `<div class="model-group"><h3 class="model-group-title">${escapeHTML(owner || "Other")}</h3>${grid(groups.get(owner))}</div>`).join("");
+  list.innerHTML = owners.map((owner) => `<div class="model-group"><h4>${escapeHTML(owner || "Other")}</h4>${chips(groups.get(owner))}</div>`).join("");
+}
+
+function showCopyResult(button, result) {
+  if (result) button.dataset.copied = result;
+  else delete button.dataset.copied;
+  button.querySelector("use")?.setAttribute("href", `#icon-${result === "ok" ? "check" : result ? "alert" : "copy"}`);
 }
 
 async function copyModel(button) {
@@ -414,21 +511,17 @@ async function copyModel(button) {
     }
   }
   clearTimeout(copyTimers.get(button));
-  button.textContent = ok ? "Copied" : "Failed";
+  showCopyResult(button, ok ? "ok" : "failed");
   $("announcement").textContent = ok ? `Copied ${id}.` : `Could not copy ${id}.`;
   copyTimers.set(button, setTimeout(() => {
-    if (button.isConnected) button.textContent = "Copy";
+    showCopyResult(button, "");
     copyTimers.delete(button);
   }, 1500));
 }
 
-function scopeLink(kind, value, label, pill = false) {
+function scopeLink(kind, value, html, className = "account-link") {
   const url = filterURL(kind === "account" ? value : "", kind === "instance" ? value : "", state.period);
-  return `<a class="${pill ? "instance-pill" : "scope-link"}" href="${escapeHTML(url)}" data-scope-kind="${kind}" data-scope-value="${escapeHTML(value)}">${escapeHTML(label)}</a>`;
-}
-
-function instancePills(names) {
-  return names?.length ? `<span class="instance-pills">${names.map((name) => scopeLink("instance", name, name, true)).join("")}</span>` : "—";
+  return `<a class="${className}" href="${escapeHTML(url)}" data-scope-kind="${kind}" data-scope-value="${escapeHTML(value)}">${html}</a>`;
 }
 
 function updateAccountLabels(accounts) {
@@ -446,164 +539,149 @@ function accountLabel(login) {
   return state.showAccountNames && login ? accountLabels.get(login.toLowerCase()) ?? login : login;
 }
 
-function renderAccounts(accounts) {
-  if (!accounts.length) {
-    $("accounts").innerHTML = empty(state.dashboardErrors.length ? "GitHub quotas unavailable." : "No GitHub accounts found. Configure endpoints or connect Copilot API containers to the dashboard network.");
+function renderAccounts(accounts, unlinked) {
+  const rows = [...accounts, ...unlinked];
+  if (!rows.length) {
+    $("accounts-note").textContent = "";
+    $("accounts").innerHTML = empty(state.dashboardErrors.length ? "Accounts are unavailable." : "No GitHub accounts found. Configure endpoints or connect Copilot API containers to the dashboard network.");
     return;
   }
-  const premium = (a) => a.quota_snapshots?.premium_interactions;
-  $("accounts").innerHTML = sortableTable("accounts", "GitHub Accounts", ["Account", "Plan", "Premium Usage", "Premium Used", "Premium Remaining", "Premium Total", "Reset Date", "Proxy Instances"], accounts,
-    [(a) => accountLabel(a.login), (a) => a.copilot_plan, (a) => usedPercentValue(premium(a)), (a) => usedValue(premium(a)), (a) => remainingValue(premium(a)), (a) => validMeteredQuota(premium(a)) ? premium(a).entitlement : null, (a) => a.quota_reset_date, (a) => a.instances?.join(" ")],
-    (a) => `<tr><td class="text-cell">${scopeLink("account", a.login, accountLabel(a.login))}</td><td>${escapeHTML(a.copilot_plan)}</td><td class="number">${quotaUsage(premium(a))}</td><td class="number">${quotaUsed(premium(a))}</td><td class="number">${quotaRemaining(premium(a))}</td><td class="number">${quotaTotal(premium(a))}</td><td>${escapeHTML(a.quota_reset_date)}</td><td>${instancePills(a.instances)}</td></tr>`);
+  $("accounts-note").textContent = `${number(accounts.length)} total`;
+  const resets = new Set(accounts.map((a) => a.quota_reset_date).filter(Boolean));
+  const cycle = resets.size === 1 ? `resets ${dateText([...resets][0], { month: "short", day: "numeric" })}` : "current billing cycle";
+  const source = (name, label, note) => `${icon(name)}${label}<span class="muted">${escapeHTML(note)}</span>`;
+  const premium = (row) => row.quota_snapshots?.premium_interactions;
+  $("accounts").innerHTML = sortableTable("accounts", "Accounts", [
+    textColumn("Account", (row) => row.login ? accountLabel(row.login) : row.name, (row) => row.login
+      ? scopeLink("account", row.login, escapeHTML(accountLabel(row.login)))
+      : `${scopeLink("instance", row.name, escapeHTML(row.name))}<span class="cell-note">Quota unavailable</span>`),
+    ...groupColumns(source("github", "Reported by GitHub", `premium quota, ${cycle}`), [
+      textColumn("Plan", (row) => row.copilot_plan, (row) => escapeHTML(planText(row.copilot_plan))),
+      { label: "% used", value: (row) => usedPercentValue(premium(row)), cell: (row) => quotaUsage(premium(row)) },
+      { label: "Used", value: (row) => usedValue(premium(row)), cell: (row) => quotaUsed(premium(row)) },
+      { label: "Remaining", value: (row) => remainingValue(premium(row)), cell: (row) => quotaRemaining(premium(row)) },
+      { label: "Total", value: (row) => validMeteredQuota(premium(row)) ? premium(row).entitlement : null, cell: (row) => quotaTotal(premium(row)) },
+    ]),
+    ...groupColumns(source("brand", "Counted by Copilot API", periods[state.period].toLowerCase()), [
+      numberColumn("Tokens", (row) => row.totals?.total_tokens, tokens),
+      numberColumn("Requests", (row) => row.totals?.request_count),
+      costColumn((row) => row.totals?.costs),
+      cacheHitColumn((row) => row.totals),
+    ]),
+  ], rows);
 }
 
-function renderInstances(instances) {
-  if (!instances.length) {
-    $("instances").innerHTML = empty("No proxy instances discovered.");
-    return;
-  }
-  $("instances").innerHTML = sortableTable("instances", "Proxy Instances", ["Instance", "Status", "Active Account", "Tokens", "Proxy Requests", "Cache Hit Rate", "Est. API Cost"], instances,
-    [(p) => p.name, (p) => Number(p.reachable), (p) => accountLabel(p.active_login), (p) => p.totals?.total_tokens, (p) => p.totals?.request_count, (p) => cacheHitRate(p.totals), (p) => costValue(p.totals?.costs)],
-    (p) => {
-      const account = p.active_login ? scopeLink("account", p.active_login, accountLabel(p.active_login)) : "—";
-      return `<tr><td class="text-cell">${scopeLink("instance", p.name, p.name)}</td><td><span class="badge${p.reachable ? "" : " unavailable"}">${p.reachable ? "Available" : "Unavailable"}</span></td><td class="text-cell">${account}</td><td class="number">${tokens(p.totals?.total_tokens)}</td><td class="number">${number(p.totals?.request_count)}</td><td class="number">${cacheHitRateText(p.totals)}</td><td class="number">${money(p.totals?.costs)}</td></tr>`;
-    }, { index: 6, costs: (p) => p.totals?.costs });
+function renderIdentity(account, scoped) {
+  $("identity").hidden = !scoped;
+  if (!scoped) { $("identity").innerHTML = ""; return; }
+  const back = scopeLink("all", "", `${icon("back")}All accounts`, "back-link");
+  const title = account
+    ? `<h2 id="identity-account" data-login="${escapeHTML(account.login)}">${escapeHTML(accountLabel(account.login))}</h2>${account.copilot_plan ? `<span class="badge">${escapeHTML(planText(account.copilot_plan))}</span>` : ""}`
+    : `<h2>${escapeHTML(state.account || state.instance)}</h2>`;
+  const reset = account?.quota_reset_date ? ` · Resets ${escapeHTML(dateText(account.quota_reset_date, { month: "short", day: "numeric", year: "numeric" }))}` : "";
+  $("identity").innerHTML = `${back}<div class="identity-title">${title}</div>
+    <div class="section-title">${icon("github")}<h2>GitHub quota</h2><span class="muted">Reported by GitHub for the current billing cycle${reset}</span></div>
+    ${account ? renderQuotas(account) : `<div class="card">${empty("GitHub quota is unavailable for this account.")}</div>`}`;
 }
 
 function renderErrors() {
-  const unique = new Map([...state.dashboardErrors, ...state.eventErrors].map((e) => [JSON.stringify([e.target, e.operation, e.message]), e]));
-  $("errors-section").hidden = unique.size === 0;
-  $("errors-alert").hidden = unique.size === 0;
-  $("errors-alert").innerHTML = unique.size ? `<span>${number(unique.size)} data source ${unique.size === 1 ? "error" : "errors"}.</span> <a href="#errors-section">View details</a>` : "";
-  $("errors").innerHTML = unique.size ? table("Data source errors", ["Target", "Operation", "Error"], [...unique.values()].map((e) => `<tr><td>${escapeHTML(e.target)}</td><td>${escapeHTML(e.operation)}</td><td>${escapeHTML(e.message)}</td></tr>`)) : "";
+  const unique = [...new Map([...state.dashboardErrors, ...state.eventErrors].filter((e) => !unrelatedTargets.has(e.target)).map((e) => [JSON.stringify([e.target, e.operation, e.message]), e])).values()];
+  $("errors").hidden = !unique.length;
+  $("errors-summary").textContent = unique.length ? `Some data could not be loaded (${number(unique.length)})` : "";
+  $("errors-list").innerHTML = unique.length ? table("Data source errors", [
+    textColumn("Source", (e) => e.target), textColumn("Operation", (e) => e.operation), textColumn("Error", (e) => e.message),
+  ], unique) : "";
+  return unique.length;
 }
 
-function updateScopeOptions(accounts, instances) {
-  const options = [new Option("All", "")];
-  for (const [kind, label, names] of [
-    ["account", "GitHub Accounts", accounts.map((a) => a.login)],
-    ["instance", "Proxy Instances", instances.map((p) => p.name)],
-  ]) {
-    const group = document.createElement("optgroup");
-    group.label = label;
-    for (const name of names) group.append(new Option(name, `${kind}:${name}`));
-    options.push(group);
-  }
-  $("scope").replaceChildren(...options);
+function updateScopeOptions(accounts, unlinked) {
+  $("scope").replaceChildren(new Option("All accounts", ""),
+    ...accounts.map((a) => new Option(a.login, `account:${a.login}`)),
+    ...unlinked.map((p) => new Option(p.name, `instance:${p.name}`)));
   selectScopeOption();
 }
 
-function clockText(timestamp) {
-  if (!numeric(timestamp)) return "";
-  return new Date(timestamp).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
-}
-
-function intervalText(ms) {
-  for (const [unit, size] of [["h", 3_600_000], ["m", 60_000], ["s", 1000]]) {
-    if (ms >= size && ms % size === 0) return `${ms / size}${unit}`;
-  }
-  return `${ms}ms`;
-}
-
-function renderMeta(meta) {
-  const time = clockText(meta?.snapshot_at_ms);
-  $("snapshot-status").textContent = meta ? [
-    time ? `Snapshot ${time}` : "Snapshot unavailable",
-    numeric(meta.sync_interval_ms) ? `Auto-sync ${intervalText(meta.sync_interval_ms)}` : "Auto-sync off",
-  ].join(" · ") : "";
-  $("telemetry-source").hidden = !meta;
-  $("telemetry-source").textContent = meta?.telemetry_source === "dashboard_sqlite" ? "Dashboard SQLite Archive" : "Proxy Local DB";
-  $("telemetry-timezone").hidden = !meta?.timezone;
-  $("telemetry-timezone").textContent = meta?.timezone ? `TZ ${meta.timezone}` : "";
-}
-
-function renderDashboard(data) {
+function renderDashboard(data, trend) {
   const accounts = data?.github_accounts ?? [], instances = data?.proxy_instances ?? [];
-  const scope = data?.scope;
-  if (scope?.account) state.account = scope.account;
-  updateScopeOptions(accounts, instances);
+  if (data?.scope?.account) state.account = data.scope.account;
+  // Endpoints that cannot report their GitHub login stay reachable under their own name.
+  const unlinked = instances.filter((p) => !p.active_login);
+  updateScopeOptions(accounts, unlinked);
   updateAccountLabels(accounts);
 
   const scoped = Boolean(state.account || state.instance);
   const selected = instances.find((p) => p.name === state.instance);
-  const login = state.account || selected?.active_login;
-  const account = login && accounts.find((a) => a.login.toLowerCase() === login.toLowerCase());
-  $("identity").hidden = !scoped;
-  $("quotas").hidden = !account;
+  const login = (state.account || selected?.active_login || "").toLowerCase();
+  const account = login ? accounts.find((a) => a.login.toLowerCase() === login) : undefined;
+  const sources = selected ? [selected.name] : account?.instances ?? [];
+  // An endpoint that cannot report its login may belong to the selected account, so its errors stay visible.
+  const unrelated = instances.filter((p) => !sources.includes(p.name) && (selected || p.active_login));
+  unrelatedTargets = new Set(sources.length ? unrelated.map((p) => p.name) : []);
+  renderIdentity(account, scoped);
   $("accounts-section").hidden = scoped;
-  $("identity").innerHTML = account
-    ? `<h3 id="identity-account" data-login="${escapeHTML(account.login)}">${escapeHTML(accountLabel(account.login))}</h3><span class="muted">Plan ${escapeHTML(account.copilot_plan)} · Quota resets ${escapeHTML(account.quota_reset_date)}</span>${instancePills(account.instances)}`
-    : scoped ? empty("GitHub quotas unavailable for this selection.") : "";
-  if (account) renderQuotas(account);
-  else $("quotas").innerHTML = "";
-  if (!scoped) renderAccounts(accounts);
+  if (!scoped) renderAccounts(accounts, unlinked);
+  const updated = timeText(data?.meta?.snapshot_at_ms);
+  $("updated").textContent = updated ? `Updated ${updated}` : "";
 
-  const bound = new Set(account?.instances ?? []);
-  $("instances-section").hidden = scoped && !(state.account && bound.size > 1);
-  if (!$("instances-section").hidden) renderInstances(scoped ? instances.filter((p) => bound.has(p.name)) : instances);
-  renderMeta(data?.meta);
-  renderMetrics(data?.telemetry?.totals);
-  renderTrend(data?.telemetry?.days);
-  renderModels(data?.telemetry?.by_model);
+  const usage = data?.telemetry, chart = trend?.telemetry ?? usage;
+  renderMetrics(usage?.totals);
+  $("trend-note").textContent = `Tokens by model family · ${periods[chart?.period ?? state.period]}`;
+  renderTrend(chart?.days);
+  renderModels(usage?.by_model);
 
-  state.liveInstance = scope?.live_instance ?? null;
-  const live = state.liveInstance !== null;
-  const choose = !live && Boolean(state.account) && bound.size > 1;
-  liveTotals = live ? instances.find((p) => p.name === state.liveInstance)?.totals ?? null : null;
-  $("live-section").hidden = !live && !choose;
-  $("live-instance").hidden = !live;
-  $("live-instance").textContent = state.liveInstance ?? "";
-  $("live-selector").hidden = !choose;
-  $("live-selector").innerHTML = choose ? `<p>Select an instance to view its models and request events.</p>${instancePills(account.instances)}` : "";
-  $("supported-models-section").hidden = !live;
-  $("events-section").hidden = !live;
-  $("events-period").textContent = `Period: ${periods[state.period]}`;
-  if (state.liveInstance !== lastModelInstance) {
-    lastModelInstance = state.liveInstance;
+  liveRequests = new Map(instances.map((p) => [p.name, p.totals?.request_count]));
+  if (!sources.includes(state.liveInstance)) state.liveInstance = sources[0] ?? null;
+  $("supported-models-section").hidden = !sources.length;
+  $("events-section").hidden = !sources.length;
+  $("events-source").hidden = sources.length < 2;
+  $("events-source").replaceChildren(...sources.map((name) => new Option(name, name)));
+  $("events-source").value = state.liveInstance ?? "";
+  const modelsScope = JSON.stringify([state.account, state.instance]);
+  if (modelsScope !== supportedModelsScope) {
+    supportedModelsScope = modelsScope;
     state.supportedModelsOpen = true;
     state.supportedModelsQuery = "";
     $("supported-models-filter").value = "";
   }
-  if (live) renderSupportedModels(data?.proxy_models);
+  if (sources.length) renderSupportedModels(data?.proxy_models);
   else currentSupportedModels = null;
 }
 
-function resetEvents(message) {
+function resetEvents(message = "") {
   shownEvents = "";
-  $("events").innerHTML = empty(message);
-  $("events-count").textContent = "";
-  $("events-fetched").textContent = "";
-  $("events-mismatch").textContent = "";
-  $("events-mismatch").hidden = true;
+  $("events").innerHTML = message ? empty(message) : "";
+  $("events-note").textContent = "";
   $("page-label").textContent = "";
   $("previous").disabled = true;
   $("next").disabled = true;
 }
 
-function renderEvents(data, meta) {
-  if (!data) { resetEvents("Request events unavailable."); return; }
+function eventsNote(total) {
+  const counted = liveRequests.get(state.liveInstance), text = `${number(total)} ${total === 1 ? "request" : "requests"}`;
+  if (!numeric(counted) || total === counted) return text;
+  return `${text} · ${total > counted ? `${number(total - counted)} since the last update` : "older requests are no longer listed"}`;
+}
+
+function renderEvents(data) {
+  if (!data) { resetEvents("Request events are unavailable."); return; }
   shownEvents = JSON.stringify([state.liveInstance, state.period]);
   state.page = data.page;
   state.totalPages = data.total_pages;
-  $("events-count").textContent = `${number(data.total)} requests${timeZone ? ` · Times in ${timeZone}` : ""}`;
-  const fetched = clockText(meta?.fetched_at_ms);
-  $("events-fetched").textContent = fetched ? `Fetched ${fetched}` : "";
-  const expected = liveTotals?.request_count;
-  const mismatch = numeric(expected) && data.total !== expected;
-  $("events-mismatch").hidden = !mismatch;
-  $("events-mismatch").textContent = mismatch
-    ? `Live logs contain ${number(data.total)} requests. Telemetry shows ${number(expected)}. ${data.total > expected
-      ? "The snapshot may lag behind live logs. Click Refresh to update telemetry."
-      : "The proxy may have pruned earlier events from its live logs."}`
-    : "";
+  $("events-note").textContent = eventsNote(data.total);
   $("page-label").textContent = `Page ${number(data.page)} of ${number(Math.max(1, data.total_pages))}`;
   $("previous").disabled = data.page <= 1;
   $("next").disabled = data.page >= data.total_pages;
-  $("events").innerHTML = data.items.length ? table("Request Events", ["Time", "Model", "Source", "Endpoint", "Input", "Output", "Cache read", "Cache creation", "Duration", "Tokens", "Est. API Cost", "Outcome"], data.items.map((e) => {
-    const date = new Date(e.created_at_ms);
-    const time = Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("en-US");
-    return `<tr><td title="${escapeHTML(e.created_at_utc)}">${escapeHTML(time)}</td><td class="text-cell">${escapeHTML(e.model)}</td><td>${escapeHTML(e.provider_name || e.source || "—")}</td><td>${escapeHTML(e.endpoint)}</td>${[e.input_tokens, e.output_tokens, e.cache_read_input_tokens, e.cache_creation_input_tokens].map((v) => `<td class="number">${tokens(v)}</td>`).join("")}<td class="number">${duration(e.duration_ms)}</td><td class="number">${tokens(e.total_tokens)}</td><td class="number">${money(e.cost ? [e.cost] : null)}</td><td>${requestOutcome(e.request_outcome)}</td></tr>`;
-  })) : empty("No request events for this period.");
+  $("events").innerHTML = data.items.length ? table("Request events", [
+    textColumn("Time", (e) => e.created_at_ms, (e) => `<time title="${escapeHTML(e.created_at_utc)}">${escapeHTML(timeText(e.created_at_ms, { second: "2-digit" }) || "—")}</time>`),
+    textColumn("Model", (e) => e.model),
+    textColumn("Source", (e) => e.provider_name || e.source || "—"),
+    textColumn("Endpoint", (e) => e.endpoint),
+    { ...textColumn("Outcome", (e) => e.request_outcome, (e) => requestOutcome(e.request_outcome)), title: "HTTP/body completion. Completed does not certify model success." },
+    numberColumn("Duration", (e) => e.duration_ms, duration),
+    numberColumn("Tokens", (e) => e.total_tokens, tokens),
+    costColumn((e) => e.cost ? [e.cost] : null),
+    ...tokenColumns,
+  ], data.items) : empty("No request events in this period.");
 }
 
 async function request(path, query, signal, method = "GET") {
@@ -638,7 +716,7 @@ async function loadEvents() {
     const result = await request("api/v1/events", new URLSearchParams({ instance: state.liveInstance, period: state.period, page: state.page, page_size: 20 }), controller.signal);
     if (id !== refreshID || controller.signal.aborted) return;
     state.eventErrors = result.errors;
-    renderEvents(result.data, result.meta);
+    renderEvents(result.data);
     renderErrors();
     $("announcement").textContent = result.data ? `Events page ${result.data.page} loaded.` : "Events request failed.";
   } catch (error) {
@@ -654,7 +732,7 @@ function setEventsLoading(loading) {
 }
 
 function setSyncing(syncing) {
-  $("refresh").textContent = syncing ? "Syncing…" : "Refresh";
+  $("refresh-label").textContent = syncing ? "Refreshing…" : "Refresh";
   $("refresh").setAttribute("aria-disabled", String(syncing));
 }
 
@@ -670,32 +748,30 @@ async function refresh(sync = false) {
   $("previous").disabled = true;
   $("next").disabled = true;
   setSyncing(sync);
-  $("announcement").textContent = sync ? "Syncing usage…" : "Loading usage…";
-  const query = new URLSearchParams({ period: state.period });
-  if (state.account) query.set("account", state.account);
-  if (state.instance) query.set("instance", state.instance);
+  $("announcement").textContent = sync ? "Refreshing usage…" : "Loading usage…";
+  const scope = scopeQuery(state.account, state.instance);
+  const load = (period) => request("api/v1/dashboard", new URLSearchParams([["period", period], ...scope]), controller.signal);
   try {
     let syncErrors = [];
     if (sync) {
-      const syncQuery = scopeQuery(state.account, state.instance);
-      const syncResult = await request("api/v1/sync", syncQuery, controller.signal, "POST");
+      const syncResult = await request("api/v1/sync", scope, controller.signal, "POST");
       if (id !== refreshID || controller.signal.aborted) return;
       syncErrors = syncResult.errors;
     }
-    const result = await request("api/v1/dashboard", query, controller.signal);
+    // A single day has no trend, so Today is charted against the last seven days.
+    const [result, trend] = await Promise.all([load(state.period), state.period === "today" ? load("last_7_days") : null]);
     if (id !== refreshID || controller.signal.aborted) return;
-    state.dashboardErrors = [...syncErrors, ...result.errors];
+    state.dashboardErrors = [...syncErrors, ...result.errors, ...(trend?.errors ?? [])];
     state.eventErrors = [];
     tableViews.clear();
-    renderDashboard(result.data);
+    renderDashboard(result.data, trend?.data);
     const urlAccount = new URLSearchParams(location.search).get("account");
     if (urlAccount && urlAccount !== state.account && urlAccount.toLowerCase() === state.account.toLowerCase()) {
       const url = new URL(location.href);
       url.searchParams.set("account", state.account);
       history.replaceState(null, "", url.href);
     }
-    renderErrors();
-    $("announcement").textContent = state.dashboardErrors.length ? "Usage loaded with data source errors listed below." : "Usage loaded.";
+    $("announcement").textContent = renderErrors() ? "Usage loaded. Some data could not be loaded." : "Usage loaded.";
     if (state.liveInstance !== null) {
       if (shownEvents !== JSON.stringify([state.liveInstance, state.period])) resetEvents("Loading events…");
       void loadEvents();
@@ -754,7 +830,7 @@ function applyFilters({ account, instance, period }) {
   state.instance = instance;
   state.period = period;
   selectScopeOption();
-  $("period").value = period;
+  for (const input of $("period").elements) input.checked = input.value === period;
 }
 
 function selectFilters(account, instance, period) {
@@ -795,15 +871,14 @@ function setTheme(theme) {
   }
 }
 
-$("controls").addEventListener("submit", (event) => {
-  event.preventDefault();
+$("refresh").addEventListener("click", () => {
   if ($("refresh").getAttribute("aria-disabled") !== "true") void refresh(true);
 });
 $("scope").addEventListener("change", () => {
   const value = $("scope").value;
   selectFilters(value.startsWith("account:") ? value.slice(8) : "", value.startsWith("instance:") ? value.slice(9) : "", state.period);
 });
-$("period").addEventListener("change", () => selectFilters(state.account, state.instance, $("period").value));
+$("period").addEventListener("change", (event) => selectFilters(state.account, state.instance, event.target.value));
 $("supported-models-toggle").addEventListener("click", () => {
   state.supportedModelsOpen = !state.supportedModelsOpen;
   updateSupportedModelsToggle();
@@ -820,47 +895,56 @@ window.addEventListener("popstate", () => {
   applyFilters(filters);
   void refresh();
 });
+function reloadEvents() {
+  state.page = 1;
+  void loadEvents();
+}
+$("events-source").addEventListener("change", () => {
+  state.liveInstance = $("events-source").value;
+  resetEvents("Loading events…");
+  reloadEvents();
+});
 $("reload-events").addEventListener("click", () => {
-  if ($("reload-events").getAttribute("aria-disabled") !== "true") {
-    state.page = 1;
-    void loadEvents();
-  }
+  if ($("reload-events").getAttribute("aria-disabled") !== "true") reloadEvents();
 });
 $("previous").addEventListener("click", () => { if (state.page > 1) { state.page--; void loadEvents(); } });
 $("next").addEventListener("click", () => { if (state.page < state.totalPages) { state.page++; void loadEvents(); } });
 document.addEventListener("keydown", (event) => {
   if (!["d", "D"].includes(event.key) || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.repeat || event.isComposing) return;
-  if (event.target?.isContentEditable || event.target?.closest?.("input, textarea, select")) return;
+  if (event.target?.isContentEditable || event.target?.closest?.("input:not([type=radio]), textarea, select")) return;
   if (!accountLabels.size) return;
   event.preventDefault();
   state.showAccountNames = !state.showAccountNames;
-  for (const id of ["accounts", "instances"]) {
-    if (!$(`${id}-section`).hidden && tableViews.has(id)) redrawTable(id);
-  }
+  if (!$("accounts-section").hidden && tableViews.has("accounts")) redrawTable("accounts");
   const identity = document.getElementById("identity-account");
   if (identity?.dataset?.login) identity.textContent = accountLabel(identity.dataset.login);
   $("announcement").textContent = state.showAccountNames ? "Account display names shown." : "Account logins shown.";
 });
 $("content").addEventListener("click", (event) => {
-  const link = event.target.closest("a[data-scope-kind]");
-  if (link && !event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-    event.preventDefault();
-    const { scopeKind, scopeValue } = link.dataset;
-    selectFilters(scopeKind === "account" ? scopeValue : "", scopeKind === "instance" ? scopeValue : "", state.period);
-    $("scope").focus({ preventScroll: true });
-    return;
-  }
   const copy = event.target.closest("button[data-copy-model]");
   if (copy) {
     void copyModel(copy);
     return;
   }
   const button = event.target.closest("button[data-sort]");
-  if (!button || button.disabled) return;
-  const id = button.dataset.sort, column = Number(button.dataset.column), sort = sorts[id];
-  sort.direction = sort.column === column ? -sort.direction : 1;
-  sort.column = column;
-  redrawTable(id);
+  if (button) {
+    if (button.disabled) return;
+    const id = button.dataset.sort, column = Number(button.dataset.column), sort = sorts[id];
+    sort.direction = sort.column === column ? -sort.direction : 1;
+    sort.column = column;
+    redrawTable(id);
+    return;
+  }
+  // Account rows open like their link, except while text in the row is being selected.
+  const direct = event.target.closest("a[data-scope-kind]");
+  const link = direct ?? (String(getSelection()) ? null : event.target.closest("tr")?.querySelector("a[data-scope-kind]"));
+  if (link && !event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    const { scopeKind, scopeValue } = link.dataset;
+    selectFilters(scopeKind === "account" ? scopeValue : "", scopeKind === "instance" ? scopeValue : "", state.period);
+    $("content").focus({ preventScroll: true });
+    scrollTo({ top: 0 });
+  }
 });
 let chartWidth = 0;
 new ResizeObserver(([entry]) => {

@@ -31,6 +31,7 @@ func (f discoveryFunc) Discover(ctx context.Context) ([]discovery.Endpoint, []di
 }
 
 type memoryHistory struct {
+	mu          sync.Mutex
 	days        []upstream.Day
 	hasSnapshot bool
 	loadErr     error
@@ -74,6 +75,8 @@ func (h *synchronizedHistory) count(name string) int {
 }
 
 func (h *memoryHistory) SaveDaily(_ context.Context, _, _, _ string, daily *upstream.Daily) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.saveCalls++
 	h.period = daily.Period
 	return nil
@@ -174,11 +177,11 @@ func TestAccountAggregationAndSelection(t *testing.T) {
 func TestAccountAliasesPreserveIdentity(t *testing.T) {
 	for _, mode := range []string{"live", "persistent"} {
 		t.Run(mode, func(t *testing.T) {
-			a := testTarget(t, "SESA836035_seemu", 100, "")
-			b := testTarget(t, "SESA676739_seemu", 200, "")
+			a := testTarget(t, "DEV000001_acme", 100, "")
+			b := testTarget(t, "DEV000002_acme", 200, "")
 			c := testTarget(t, "Unmapped", 300, "")
 			s := serviceFor(t, a, b, c)
-			s.AccountAliases = map[string]string{"sesa836035_seemu": "张三", "sesa676739_seemu": "张三"}
+			s.AccountAliases = map[string]string{"dev000001_acme": "张三", "dev000002_acme": "张三"}
 			history := &memoryHistory{hasSnapshot: true, days: []upstream.Day{{Date: "2026-09-08", Totals: &upstream.Totals{Tokens: 100}}}}
 			if mode == "persistent" {
 				s.History = history
@@ -196,11 +199,11 @@ func TestAccountAliasesPreserveIdentity(t *testing.T) {
 					t.Fatalf("account alias: %+v", account)
 				}
 			}
-			one, found := s.Dashboard(context.Background(), "lifetime", "sesa836035_seemu", "")
-			if !found || len(one.Errors) != 0 || one.Data.Scope.Account == nil || *one.Data.Scope.Account != "SESA836035_seemu" || one.Data.Telemetry.Totals.Tokens != 100 {
+			one, found := s.Dashboard(context.Background(), "lifetime", "dev000001_acme", "")
+			if !found || len(one.Errors) != 0 || one.Data.Scope.Account == nil || *one.Data.Scope.Account != "DEV000001_acme" || one.Data.Telemetry.Totals.Tokens != 100 {
 				t.Fatalf("selected account: %+v", one)
 			}
-			if mode == "persistent" && history.name != "SESA836035_seemu" {
+			if mode == "persistent" && history.name != "DEV000001_acme" {
 				t.Fatalf("history instance: %s", history.name)
 			}
 			encoded, err := json.Marshal(all.Data.GitHubAccounts)
@@ -230,11 +233,13 @@ func TestDuplicateAccountWinnerKeepsBothInstances(t *testing.T) {
 	out, _ := s.Dashboard(ctx, "today", "", "")
 	accounts := out.Data.GitHubAccounts
 	if len(accounts) != 1 || accounts[0].Login != "ALICE" || !slices.Equal(accounts[0].Instances, []string{"ALICE", "Alice"}) ||
-		out.Data.Telemetry.Totals.Tokens != 300 || len(out.Errors) != 0 {
+		accounts[0].Totals.Tokens != 300 || out.Data.Telemetry.Totals.Tokens != 300 || len(out.Errors) != 0 {
 		t.Fatalf("domains: %+v", out)
 	}
 	selected, _ := s.Dashboard(ctx, "today", "alice", "")
-	if selected.Data.Scope.LiveInstance != nil || selected.Data.ProxyModels != nil || selected.Data.Telemetry.Totals.Tokens != 300 {
+	wantModels := []upstream.CatalogModel{{ID: "ALICE", OwnedBy: "test-provider"}, {ID: "Alice", OwnedBy: "test-provider"}}
+	if selected.Data.Scope.LiveInstance != nil || !slices.Equal(selected.Data.ProxyModels, wantModels) ||
+		selected.Data.GitHubAccounts[0].Totals.Tokens != 300 || selected.Data.Telemetry.Totals.Tokens != 300 {
 		t.Fatalf("multi-instance account: %+v", selected)
 	}
 	one, found := s.Dashboard(ctx, "today", "", "Alice")
@@ -253,6 +258,52 @@ func TestDuplicateAccountWinnerKeepsBothInstances(t *testing.T) {
 	}
 	if out.Data.GitHubAccounts[0].Login != want || out.Data.ProxyInstances[0].Name != "ALICE" {
 		t.Fatalf("canonical account or instance order: %+v", out)
+	}
+}
+
+func TestMultiInstanceAccountHasCompleteTotalsAndEveryModelsError(t *testing.T) {
+	modelsErr := discovery.Failure{Target: "ALICE", Operation: "models", Message: "upstream returned HTTP 503"}
+	for _, tc := range []struct {
+		name            string
+		history         History
+		account, single int64
+	}{
+		{name: "live", account: 300, single: 300},
+		{name: "persistent", history: &memoryHistory{hasSnapshot: true, days: []upstream.Day{{Date: "2026-09-08", Totals: &upstream.Totals{Tokens: 50}}}}, account: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := serviceFor(t, testTarget(t, "Alice", 100, ""), testTarget(t, "ALICE", 200, "/models"))
+			s.History = tc.history
+			ctx := context.Background()
+			for _, scope := range []struct {
+				login, instance string
+				want            int64
+			}{{want: tc.account}, {login: "alice", want: tc.account}, {instance: "Alice", want: tc.single}} {
+				out, _ := s.Dashboard(ctx, "today", scope.login, scope.instance)
+				var got int64
+				if totals := out.Data.GitHubAccounts[0].Totals; totals != nil {
+					got = totals.Tokens
+				}
+				if got != scope.want || (scope.want == 0) != (out.Data.GitHubAccounts[0].Totals == nil) {
+					t.Fatalf("account totals for %+v: %d", scope, got)
+				}
+			}
+			out, _ := s.Dashboard(ctx, "today", "alice", "")
+			if want := []upstream.CatalogModel{{ID: "Alice", OwnedBy: "test-provider"}}; !slices.Equal(out.Data.ProxyModels, want) || !slices.Equal(out.Errors, []discovery.Failure{modelsErr}) {
+				t.Fatalf("models: %+v, errors: %+v", out.Data.ProxyModels, out.Errors)
+			}
+			if failures, _ := s.Sync(ctx, "alice", ""); !slices.Equal(failures, []discovery.Failure{modelsErr}) {
+				t.Fatalf("sync: %+v", failures)
+			}
+		})
+	}
+}
+
+func TestMergeCatalogDeduplicatesModelsInDisplayOrder(t *testing.T) {
+	first := []upstream.CatalogModel{{ID: "alpha", OwnedBy: "first"}, {ID: "Gamma"}}
+	merged := mergeCatalog(mergeCatalog(nil, first), []upstream.CatalogModel{{ID: "alpha", OwnedBy: "second"}, {ID: "Beta"}})
+	if want := []upstream.CatalogModel{{ID: "alpha", OwnedBy: "first"}, {ID: "Beta"}, {ID: "Gamma"}}; !slices.Equal(merged, want) {
+		t.Fatalf("merged catalog: %+v", merged)
 	}
 }
 

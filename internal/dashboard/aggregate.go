@@ -1,7 +1,9 @@
 package dashboard
 
 import (
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/NERVEbing/copilot-api-dashboard/internal/upstream"
@@ -27,6 +29,20 @@ func (t *Telemetry) add(totals *upstream.Totals, models []upstream.Model, days [
 	for _, day := range days {
 		t.Days = mergeDay(t.Days, day)
 	}
+}
+
+func sumInstances(instances []ProxyInstance, names []string) *upstream.Totals {
+	var sum *upstream.Totals
+	for _, instance := range instances {
+		if instance.Totals == nil || !slices.Contains(names, instance.Name) {
+			continue
+		}
+		if sum == nil {
+			sum = &upstream.Totals{}
+		}
+		addTotals(sum, *instance.Totals)
+	}
+	return sum
 }
 
 func summarizeDays(days []upstream.Day) (*upstream.Totals, []upstream.Model) {
@@ -89,6 +105,21 @@ func mergeModels(dst, src []upstream.Model) []upstream.Model {
 		addTotals(&dst[index].Totals, model.Totals)
 	}
 	sort.Slice(dst, func(i, j int) bool { return dst[i].Model < dst[j].Model })
+	return dst
+}
+
+func mergeCatalog(dst, src []upstream.CatalogModel) []upstream.CatalogModel {
+	if dst == nil {
+		dst = []upstream.CatalogModel{}
+	}
+	for _, model := range src {
+		if !slices.ContainsFunc(dst, func(known upstream.CatalogModel) bool { return known.ID == model.ID }) {
+			dst = append(dst, model)
+		}
+	}
+	slices.SortStableFunc(dst, func(a, b upstream.CatalogModel) int {
+		return strings.Compare(strings.ToLower(a.ID), strings.ToLower(b.ID))
+	})
 	return dst
 }
 

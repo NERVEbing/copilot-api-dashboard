@@ -18,7 +18,7 @@ func TestLoadAccountAliases(t *testing.T) {
 		body string
 		want map[string]string
 	}{
-		{"names", "aliases:\n  SESA836035_seemu: 张三\n  account-b: 'Alice & Bob'\n", map[string]string{"sesa836035_seemu": "张三", "account-b": "Alice & Bob"}},
+		{"names", "aliases:\n  DEV000001_acme: 张三\n  account-b: 'Alice & Bob'\n", map[string]string{"dev000001_acme": "张三", "account-b": "Alice & Bob"}},
 		{"shared name", "aliases:\n  account-a: Alice\n  account-b: Alice\n", map[string]string{"account-a": "Alice", "account-b": "Alice"}},
 		{"empty mapping", "aliases: {}\n", map[string]string{}},
 	} {

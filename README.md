@@ -1,6 +1,10 @@
 # Copilot API Dashboard
 
-A read-only dashboard for [Copilot API](https://github.com/caozhiyuan/copilot-api) instances. Track GitHub Copilot billing-cycle quotas by account, explore local tokens and requests by proxy instance, and inspect an instance's model catalog and live request events.
+A read-only dashboard for [Copilot API](https://github.com/caozhiyuan/copilot-api) instances. Track quotas, tokens, requests, and estimated costs for each GitHub Copilot account, compare model usage by day, and inspect an account's supported models and request events.
+
+<p align="center">
+  <a href="docs/images/dashboard-overview.png"><img src="docs/images/dashboard-overview.png" alt="Copilot API Dashboard overview" width="800"></a>
+</p>
 
 [Docker](#docker) · [Binary](#binary) · [Configuration](#configuration) · [Using the dashboard](#using-the-dashboard) · [API](#api) · [Development](#development)
 
@@ -84,13 +88,13 @@ Copy [`config/account-aliases.example.yaml`](config/account-aliases.example.yaml
 
 The dashboard looks for `config/account-aliases.yaml`, then `/config/account-aliases.yaml`. If neither file exists, it uses account logins. Set `COPILOT_API_DASHBOARD_ACCOUNT_ALIASES_FILE` to choose another path or to an empty string to disable names. For Docker, mount the file at `/config/account-aliases.yaml`.
 
-The file is read at startup; restart after editing it. Invalid aliases or an explicitly configured missing file prevent startup. Press `d` to toggle display names in the GitHub Accounts table, the Proxy Instances table, and the account identity bar. Account selection and URLs use the GitHub login.
+The file is read at startup; restart after editing it. Invalid aliases or an explicitly configured missing file prevent startup. Press `d` to toggle display names in the Accounts table and the account page title. Account selection and URLs use the GitHub login.
 
 ### Data refresh
 
-The dashboard collects `/usage` and `/models` once per discovered endpoint in each snapshot. In memory-only mode, the same round collects local daily usage for all six periods. Snapshots run at startup, every `COPILOT_API_DASHBOARD_SYNC_INTERVAL`, and on **Refresh**. Endpoint file and container changes appear after the next refresh, and the top bar shows the snapshot time and sync interval.
+The dashboard collects `/usage` and `/models` once per discovered endpoint in each snapshot. In memory-only mode, the same round collects local daily usage for all six periods. Snapshots run at startup, every `COPILOT_API_DASHBOARD_SYNC_INTERVAL`, and on **Refresh**. Endpoint file and container changes appear after the next refresh, and the top bar shows the time of the last update.
 
-The GitHub account list groups successful quota reads by case-insensitive login. When several instances report one login, the account uses the first quota response in discovery order (YAML before Docker, then normalized URL and name). Each instance contributes its own telemetry. If `/usage` fails, the instance stays selectable with any available telemetry, models, and live events.
+The Accounts table groups successful quota reads by case-insensitive login. When several instances report one login, the account uses the first quota response in discovery order (YAML before Docker, then normalized URL and name) and adds up the usage of all its instances. If `/usage` fails, the instance is listed under its own name with any available usage, models, and request events.
 
 ### Usage history
 
@@ -121,11 +125,22 @@ With `COPILOT_API_DASHBOARD_BASE_PATH=/dashboard`, open `/dashboard/` and config
 
 ## Using the dashboard
 
-- **Official GitHub Quotas** shows the account's plan, quota counters, and reset date for the current billing cycle. The telemetry period does not affect quotas.
-- **Proxy Local Telemetry** shows traffic routed through the discovered proxies for the selected period. Costs are estimates calculated from proxy pricing configuration. Cache hit rate divides cache-read tokens by the sum of input, cache-read, and cache-creation tokens. Combined scopes sum those counters before dividing.
-- **Live from Proxy** shows the model catalog and request logs for one instance. Select a bound instance when an account has several. **Reload** fetches the first page of events directly from that proxy. Live logs can contain requests newer than the telemetry snapshot or fewer requests than the archive because of proxy retention. The dashboard displays a notice when the counts differ.
+**All accounts** shows usage totals, daily tokens by model family, the model breakdown, and the Accounts table. Select an account to see its quotas, supported models, and request events.
 
-The **Scope** selector supports All, GitHub Accounts, and Proxy Instances. Bookmark `?account=<login>&period=<period>` or `?instance=<name>&period=<period>`. Request outcomes describe HTTP response completion. A completed response can still contain a model error.
+The dashboard labels every figure with its source:
+
+- **Reported by GitHub**: plan, quota used, remaining, and total. Quotas cover the current billing cycle, including Copilot use outside Copilot API.
+- **Counted by Copilot API**: tokens, requests, estimated costs, and cache hit rate. These cover the selected period and only the requests routed through your Copilot API instances. Costs are estimates calculated from the Copilot API pricing configuration.
+
+Other details:
+
+- For Today, the daily chart shows the last seven days with today highlighted.
+- Models are colored by family. GPT, Claude, and Gemini models use their brand color, and all other models are gray. The daily chart stacks tokens by family.
+- Cache hit rate divides cache-read tokens by the sum of input, cache-read, and cache-write tokens. Totals across accounts sum those counters before dividing.
+- Request events are read directly from the Copilot API instance. The list can include requests newer than the last update, or omit requests that the instance no longer retains. If several instances serve one account, choose the instance in the Request events panel.
+- Request outcomes describe HTTP response completion. A completed response can still contain a model error.
+
+Bookmark `?account=<login>&period=<period>` to open an account directly.
 
 ## API
 
@@ -133,11 +148,11 @@ All paths are relative to the configured base path.
 
 | Method and path | Query parameters | Response |
 | --- | --- | --- |
-| `GET /api/v1/dashboard` | Optional `period` and at most one of `account` or `instance` | Scope and snapshot metadata, full GitHub account and proxy instance lists, scoped telemetry, and a model catalog when one instance is selected |
+| `GET /api/v1/dashboard` | Optional `period` and at most one of `account` or `instance` | Scope and snapshot metadata, GitHub accounts with quotas and usage totals, proxy instances, scoped telemetry, and the combined model catalog of the selected account or instance |
 | `GET /api/v1/events` | Required `instance`, optional `period`, `page` (default 1), and `page_size` (default 20, max 100) | Live events, fetch metadata, and errors for the requested instance |
 | `POST /api/v1/sync` | At most one of `account` or `instance` | Refreshes the snapshot and, with persistence enabled, archives telemetry for the selected scope |
 
-Periods are `today`, `this_week`, `last_7_days`, `this_month`, `last_30_days` (default), and `lifetime`. Account lookups are case-insensitive and instance lookups are case-sensitive. Invalid parameters return HTTP 400. A scope missing from discovery returns HTTP 404.
+Periods are `today`, `this_week`, `last_7_days`, `this_month`, `last_30_days` (default), and `lifetime`. Account lookups are case-insensitive and instance lookups are case-sensitive. An account's `totals` add up all of its instances. Account and instance `totals` are `null` when usage is unavailable or, with persistence enabled, not fully covered by the selected scope. Invalid parameters return HTTP 400. A scope missing from discovery returns HTTP 404.
 
 ## Development
 

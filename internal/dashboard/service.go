@@ -47,8 +47,9 @@ type History interface {
 
 type GitHubAccount struct {
 	upstream.Usage
-	DisplayName string   `json:"display_name,omitempty"`
-	Instances   []string `json:"instances"`
+	DisplayName string           `json:"display_name,omitempty"`
+	Instances   []string         `json:"instances"`
+	Totals      *upstream.Totals `json:"totals"`
 }
 
 type ProxyInstance struct {
@@ -277,11 +278,11 @@ func (s *Service) Dashboard(ctx context.Context, period, accountLogin, instanceN
 			proxy.ActiveDisplayName = s.AccountAliases[strings.ToLower(*proxy.ActiveLogin)]
 		}
 		inScope := scope.Kind == "all" || slices.Contains(names, e.Name)
-		if scope.LiveInstance != nil && e.Name == *scope.LiveInstance {
+		if scope.Kind != "all" && inScope {
 			if instance.modelsErr != nil {
 				out.Errors = append(out.Errors, failure(e, "models", instance.modelsErr))
 			} else {
-				out.Data.ProxyModels = slices.Clone(instance.models)
+				out.Data.ProxyModels = mergeCatalog(out.Data.ProxyModels, instance.models)
 			}
 		}
 		switch {
@@ -317,6 +318,14 @@ func (s *Service) Dashboard(ctx context.Context, period, accountLogin, instanceN
 			proxy.Reachable = hasSnapshot
 		}
 		out.Data.ProxyInstances = append(out.Data.ProxyInstances, proxy)
+	}
+	for i := range out.Data.GitHubAccounts {
+		account := &out.Data.GitHubAccounts[i]
+		// Persisted usage is loaded only for instances in scope, which may not cover the whole account.
+		outOfScope := func(name string) bool { return scope.Kind != "all" && !slices.Contains(names, name) }
+		if s.History == nil || !slices.ContainsFunc(account.Instances, outOfScope) {
+			account.Totals = sumInstances(out.Data.ProxyInstances, account.Instances)
+		}
 	}
 	if !found {
 		out.Errors = append(out.Errors, unavailable(scope.Kind, accountLogin+instanceName))
@@ -485,7 +494,7 @@ func (s *Service) Sync(ctx context.Context, accountLogin, instanceName string) (
 		if scope.Kind != "all" && !slices.Contains(names, e.Name) {
 			continue
 		}
-		if scope.LiveInstance != nil && instance.modelsErr != nil {
+		if scope.Kind != "all" && instance.modelsErr != nil {
 			failures = append(failures, failure(e, "models", instance.modelsErr))
 		}
 		if s.History != nil {

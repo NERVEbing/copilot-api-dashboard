@@ -5,87 +5,99 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Copilot API Dashboard</title>
-  <link rel="icon" href="data:,">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f883d'/%3E%3Cpath d='M10 22v-5M16 22V10M22 22v-8' stroke='%23fff' stroke-width='3.5' stroke-linecap='round'/%3E%3C/svg%3E">
   <script>try { const theme = localStorage.getItem("copilot-api-dashboard:theme"); if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme; } catch {}</script>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <a class="skip-link" href="#content">Skip to usage</a>
+  <svg hidden>
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4L3 9.5M3 4v5.5h5.5M4 13a8 8 0 0 0 14.3 4l2.7-2.5M21 20v-5.5h-5.5"/></symbol>
+    <symbol id="icon-back" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+    <symbol id="icon-forward" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="icon-alert" viewBox="0 0 24 24"><path d="M12 4 2.8 20h18.4zM12 10v4.5M12 17.4v.1"/></symbol>
+    <symbol id="icon-copy" viewBox="0 0 24 24"><path d="M9 9h11v11H9zM15 5.5V4H4v11h1.5"/></symbol>
+    <symbol id="icon-check" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></symbol>
+    <symbol id="icon-brand" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#1f883d" stroke="none"/><path d="M10 22v-5M16 22V10M22 22v-8" stroke="#fff" stroke-width="3.5"/></symbol>
+    <symbol id="icon-github" viewBox="0 0 16 16"><path fill="currentColor" stroke="none" d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></symbol>
+  </svg>
   <header class="topbar">
     <div class="shell">
-      <h1>Copilot API Dashboard</h1>
-      <button type="button" id="theme" class="theme-toggle" title="Auto theme (click for Light)">
-        <svg class="theme-icon-auto" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z"/></svg>
-        <svg class="theme-icon-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5V5M12 19v2.5M2.5 12H5M19 12h2.5M5.28 5.28l1.77 1.77M16.95 16.95l1.77 1.77M5.28 18.72l1.77-1.77M16.95 7.05l1.77-1.77"/></svg>
-        <svg class="theme-icon-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.4 13.31A8.5 8.5 0 1 1 10.69 3.6 7 7 0 0 0 20.4 13.31z"/></svg>
-      </button>
+      <h1 class="brand"><svg class="icon" aria-hidden="true"><use href="#icon-brand"/></svg>Copilot API Dashboard</h1>
+      <div class="filters">
+        <label class="sr-only" for="scope">Account</label>
+        <select id="scope"><option value="">All accounts</option></select>
+        <fieldset id="period" class="segmented">
+          <legend class="sr-only">Period</legend>
+          <label><input type="radio" name="period" value="today"><span>Today</span></label>
+          <label><input type="radio" name="period" value="this_week"><span>This week</span></label>
+          <label><input type="radio" name="period" value="last_7_days"><span><span class="sr-only">Last </span>7 days</span></label>
+          <label><input type="radio" name="period" value="this_month"><span>This month</span></label>
+          <label><input type="radio" name="period" value="last_30_days" checked><span><span class="sr-only">Last </span>30 days</span></label>
+          <label><input type="radio" name="period" value="lifetime"><span>Lifetime</span></label>
+        </fieldset>
+      </div>
+      <div class="actions">
+        <span class="muted" id="updated"></span>
+        <button type="button" id="refresh" class="button"><svg class="icon" aria-hidden="true"><use href="#icon-refresh"/></svg><span id="refresh-label">Refresh</span></button>
+        <button type="button" id="theme" class="button icon-button" title="Auto theme (click for Light)">
+          <svg class="icon theme-icon-auto" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z"/></svg>
+          <svg class="icon theme-icon-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5V5M12 19v2.5M2.5 12H5M19 12h2.5M5.28 5.28l1.77 1.77M16.95 16.95l1.77 1.77M5.28 18.72l1.77-1.77M16.95 7.05l1.77-1.77"/></svg>
+          <svg class="icon theme-icon-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.4 13.31A8.5 8.5 0 1 1 10.69 3.6 7 7 0 0 0 20.4 13.31z"/></svg>
+        </button>
+      </div>
     </div>
   </header>
   <main class="shell">
-    <form id="controls" class="controls">
-      <div><label for="scope">Scope</label><select id="scope" name="scope"><option value="">All</option><optgroup label="GitHub Accounts"></optgroup><optgroup label="Proxy Instances"></optgroup></select></div>
-      <button class="primary" type="submit" id="refresh">Refresh</button>
-      <span class="muted" id="snapshot-status" role="status"></span>
-    </form>
-    <div id="errors-alert" class="alert" hidden></div>
+    <details id="errors" class="notice" hidden>
+      <summary><svg class="icon" aria-hidden="true"><use href="#icon-alert"/></svg><span id="errors-summary"></span></summary>
+      <div id="errors-list"></div>
+    </details>
     <p id="announcement" class="sr-only" role="status" aria-live="polite"></p>
     <div id="content" tabindex="-1" aria-busy="true">
-      <section class="domain" aria-labelledby="github-title">
-        <div class="section-header"><h2 id="github-title">Official GitHub Quotas</h2><div class="badges"><span class="badge">GitHub API</span><span class="badge">Billing cycle · Not affected by period filter</span></div></div>
-        <div id="identity" class="identity" hidden></div>
-        <div id="quotas" class="quota-grid" aria-label="Account quotas" hidden></div>
-        <section id="accounts-section" class="panel" aria-labelledby="accounts-title"><div class="panel-header"><h3 id="accounts-title">GitHub Accounts</h3></div><div id="accounts"><p class="empty">Loading accounts…</p></div></section>
+      <section id="identity" aria-label="Account" hidden></section>
+      <section aria-labelledby="usage-title">
+        <div class="section-title"><svg class="icon" aria-hidden="true"><use href="#icon-brand"/></svg><h2 id="usage-title">API usage</h2><span class="muted">Counted by Copilot API from the requests it served</span></div>
+        <dl id="metrics" class="stats"><div class="card stat skeleton"></div><div class="card stat skeleton"></div><div class="card stat skeleton"></div><div class="card stat skeleton"></div></dl>
       </section>
-      <section class="domain" aria-labelledby="telemetry-title">
-        <div class="section-header">
-          <div>
-            <div class="panel-title-group"><h2 id="telemetry-title">Proxy Local Telemetry</h2><div class="badges"><span class="badge" id="telemetry-source" hidden></span><span class="badge" id="telemetry-timezone" hidden></span></div></div>
-            <p class="domain-note muted">Traffic routed through discovered Copilot API proxies only. Excludes direct IDE/CLI usage on GitHub.</p>
+      <section class="card" aria-labelledby="trend-title">
+        <div class="card-header"><h3 id="trend-title">Daily usage</h3><span class="muted" id="trend-note"></span></div>
+        <div id="trend"><div class="skeleton skeleton-chart"></div></div>
+      </section>
+      <section class="card" aria-labelledby="models-title">
+        <div class="card-header"><h3 id="models-title">Model breakdown</h3></div>
+        <div id="models"><div class="skeleton skeleton-table"></div></div>
+      </section>
+      <section id="accounts-section" aria-labelledby="accounts-title">
+        <div class="section-title"><h2 id="accounts-title">Accounts</h2><span class="muted" id="accounts-note"></span></div>
+        <div id="accounts" class="card"><div class="skeleton skeleton-table"></div></div>
+      </section>
+      <section id="supported-models-section" class="card" aria-labelledby="supported-models-title" hidden>
+        <div class="card-header">
+          <h3 id="supported-models-title">Supported models</h3><span class="muted" id="supported-models-note"></span>
+          <div class="card-actions">
+            <input type="search" id="supported-models-filter" aria-label="Filter supported models" placeholder="Filter models…" autocomplete="off" spellcheck="false">
+            <button type="button" id="supported-models-toggle" class="button" aria-expanded="true" aria-controls="supported-models">Hide</button>
           </div>
-          <div><label for="period">Period</label><select id="period" name="period">
-            <option value="today">Today</option><option value="this_week">This week</option>
-            <option value="last_7_days">Last 7 days</option><option value="this_month">This month</option>
-            <option value="last_30_days" selected>Last 30 days</option><option value="lifetime">Lifetime</option>
-          </select></div>
         </div>
-        <div id="metrics" class="metrics"><p class="empty">Loading usage…</p></div>
-        <section id="instances-section" class="panel" aria-labelledby="instances-title"><div class="panel-header"><h3 id="instances-title">Proxy Instances</h3></div><div id="instances"></div></section>
-        <section id="trend-section" class="panel" aria-labelledby="trend-title"><div class="panel-header"><h3 id="trend-title">Daily usage</h3><span class="muted">Total tokens</span></div><div id="trend"><p class="empty">Loading daily usage…</p></div></section>
-        <section class="panel" aria-labelledby="models-title"><div class="panel-header"><h3 id="models-title">Model breakdown</h3></div><div id="models"><p class="empty">Loading models…</p></div></section>
+        <div id="supported-models"></div>
       </section>
-      <section id="live-section" class="domain" aria-labelledby="live-title" hidden>
-        <div class="section-header"><h2 id="live-title">Live from Proxy</h2><span class="badge" id="live-instance" hidden></span></div>
-        <div id="live-selector" class="panel live-selector" hidden></div>
-        <section id="supported-models-section" class="panel" aria-labelledby="supported-models-title" hidden>
-          <div class="panel-header">
-            <div class="panel-title-group">
-              <h3 id="supported-models-title">Proxy Models</h3>
-              <span class="badge">Proxy /models</span>
-              <span class="muted" id="supported-models-count"></span>
-            </div>
-            <button type="button" id="supported-models-toggle" class="panel-toggle" aria-expanded="true" aria-controls="supported-models-body">Hide</button>
+      <section id="events-section" class="card" aria-labelledby="events-title" hidden>
+        <div class="card-header">
+          <h3 id="events-title">Request events</h3><span class="muted" id="events-note"></span>
+          <div class="card-actions">
+            <select id="events-source" aria-label="Request log" hidden></select>
+            <button type="button" id="reload-events" class="button icon-button" title="Reload request events"><svg class="icon" aria-hidden="true"><use href="#icon-refresh"/></svg><span class="sr-only">Reload request events</span></button>
           </div>
-          <div id="supported-models-body">
-            <div id="supported-models-toolbar" class="models-toolbar" hidden>
-              <label class="sr-only" for="supported-models-filter">Filter proxy models</label>
-              <input type="search" id="supported-models-filter" placeholder="Filter models…" autocomplete="off" spellcheck="false">
-              <span class="muted" id="supported-models-match"></span>
-            </div>
-            <div id="supported-models"></div>
-          </div>
-        </section>
-        <section id="events-section" class="panel" aria-labelledby="events-title" hidden>
-          <div class="panel-header">
-            <div class="panel-title-group"><h3 id="events-title">Request Events</h3><span class="badge">Live · Proxy Local Logs</span><span class="badge" id="events-period"></span></div>
-            <div class="events-actions"><span class="muted" id="events-count"></span><span class="muted" id="events-fetched"></span><button type="button" id="reload-events" class="panel-toggle">Reload</button></div>
-          </div>
-          <p id="events-mismatch" class="events-notice" role="status" hidden></p>
-          <div id="events" aria-busy="false"></div>
-          <nav class="pagination" aria-label="Event pagination"><span id="page-label" aria-live="polite"></span><div><button type="button" id="previous" disabled>Previous</button><button type="button" id="next" disabled>Next</button></div></nav>
-        </section>
+        </div>
+        <div id="events" aria-busy="false"></div>
+        <nav class="pagination" aria-label="Event pagination">
+          <span class="muted" id="page-label" aria-live="polite"></span>
+          <button type="button" id="previous" class="button" disabled><svg class="icon" aria-hidden="true"><use href="#icon-back"/></svg>Previous</button>
+          <button type="button" id="next" class="button" disabled>Next<svg class="icon" aria-hidden="true"><use href="#icon-forward"/></svg></button>
+        </nav>
       </section>
     </div>
-    <section id="errors-section" class="panel errors" aria-labelledby="errors-title" hidden><div class="panel-header"><h2 id="errors-title">Data source errors</h2></div><div id="errors"></div></section>
     <noscript><p class="empty">Enable JavaScript to view usage.</p></noscript>
   </main>
   <script type="module" src="./app.js"></script>
