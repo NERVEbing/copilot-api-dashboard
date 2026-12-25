@@ -9,6 +9,36 @@ import (
 
 const maxFilledLifetimeDays = 366
 
+type Day struct {
+	Date     string           `json:"date"`
+	Recorded bool             `json:"recorded"`
+	Totals   upstream.Totals  `json:"totals"`
+	Models   []upstream.Model `json:"by_model"`
+}
+
+func (t *Telemetry) add(totals *upstream.Totals, models []upstream.Model, days []upstream.Day) {
+	if t.Totals == nil {
+		t.Totals = &upstream.Totals{Costs: []upstream.Cost{}}
+		t.Models = []upstream.Model{}
+		t.Days = []Day{}
+	}
+	addTotals(t.Totals, *totals)
+	t.Models = mergeModels(t.Models, models)
+	for _, day := range days {
+		t.Days = mergeDay(t.Days, day)
+	}
+}
+
+func summarizeDays(days []upstream.Day) (*upstream.Totals, []upstream.Model) {
+	totals := &upstream.Totals{Costs: []upstream.Cost{}}
+	models := []upstream.Model{}
+	for _, day := range days {
+		addTotals(totals, *day.Totals)
+		models = mergeModels(models, day.Models)
+	}
+	return totals, models
+}
+
 func addTotals(dst *upstream.Totals, src upstream.Totals) {
 	dst.Input += src.Input
 	dst.Output += src.Output

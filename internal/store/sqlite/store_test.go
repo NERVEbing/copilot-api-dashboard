@@ -2,8 +2,11 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,7 +47,7 @@ func TestSaveDailyDetectsNonOverlappingRebuild(t *testing.T) {
 			start := time.Date(2026, 9, 11, 0, 0, 0, 0, time.Local)
 			oldEnd := start.Add(9 * time.Hour)
 			old := testDay("2026-09-11", start, 61, 522000, "claude-sonnet-5")
-			if err := store.SaveDaily(ctx, "docker", "source-a", "http://example", "Alice", testDaily(oldEnd.UnixMilli(), old)); err != nil {
+			if err := store.SaveDaily(ctx, "docker", "source-a", "http://example", testDaily(oldEnd.UnixMilli(), old)); err != nil {
 				t.Fatal(err)
 			}
 			// Reopen the existing database before recovering the interrupted history.
@@ -63,14 +66,14 @@ func TestSaveDailyDetectsNonOverlappingRebuild(t *testing.T) {
 				current.Totals.Input = tokens - 50
 				current.Models[0].Totals = *current.Totals
 				end := oldEnd.Add(time.Duration(i+1) * time.Hour)
-				if err := store.SaveDaily(ctx, "docker", "source-a", "http://example", "Alice", testDaily(end.UnixMilli(), current)); err != nil {
+				if err := store.SaveDaily(ctx, "docker", "source-a", "http://example", testDaily(end.UnixMilli(), current)); err != nil {
 					t.Fatal(err)
 				}
 				var segments int
 				if err := store.db.QueryRow("SELECT COUNT(*) FROM usage_segments").Scan(&segments); err != nil || segments != 2 {
 					t.Fatalf("segments=%d err=%v", segments, err)
 				}
-				days, found, err := store.LoadDaily(ctx, "source-a", "http://example", "Alice", "lifetime", end)
+				days, found, err := store.LoadDaily(ctx, "source-a", "http://example", "lifetime", end)
 				if err != nil || !found || len(days) != 1 {
 					t.Fatalf("load: days=%+v found=%v err=%v", days, found, err)
 				}
@@ -97,11 +100,11 @@ func TestSaveDailyKeepsReliableHistoryForOverlappingOrStaleSnapshots(t *testing.
 			defer func() { _ = store.Close() }()
 			start := time.Date(2026, 9, 11, 0, 0, 0, 0, time.Local)
 			end := start.Add(10 * time.Hour)
-			if err := store.SaveDaily(ctx, "docker", "source-a", "http://example", "Alice",
+			if err := store.SaveDaily(ctx, "docker", "source-a", "http://example",
 				testDaily(end.UnixMilli(), testDay("2026-09-11", start, 61, 10, "old-model"))); err != nil {
 				t.Fatal(err)
 			}
-			before, _, err := store.LoadDaily(ctx, "source-a", "http://example", "Alice", "lifetime", end)
+			before, _, err := store.LoadDaily(ctx, "source-a", "http://example", "lifetime", end)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -110,11 +113,11 @@ func TestSaveDailyKeepsReliableHistoryForOverlappingOrStaleSnapshots(t *testing.
 				currentEnd = end.Add(-time.Minute)
 			}
 			current := testDay("2026-09-11", end.Add(-time.Hour), 1000, 100, "new-model")
-			err = store.SaveDaily(ctx, "docker", "source-a", "http://example", "Alice", testDaily(currentEnd.UnixMilli(), current))
+			err = store.SaveDaily(ctx, "docker", "source-a", "http://example", testDaily(currentEnd.UnixMilli(), current))
 			if stale && err != nil || !stale && (err == nil || err.Error() != "daily usage snapshot is incomplete") {
 				t.Fatalf("save error: %v", err)
 			}
-			after, _, err := store.LoadDaily(ctx, "source-a", "http://example", "Alice", "lifetime", end)
+			after, _, err := store.LoadDaily(ctx, "source-a", "http://example", "lifetime", end)
 			if err != nil || !reflect.DeepEqual(before, after) {
 				t.Fatalf("reliable history changed: before=%+v after=%+v err=%v", before, after, err)
 			}
@@ -139,30 +142,30 @@ func TestSaveDailyAccumulatesResetSegmentsAndSurvivesRestart(t *testing.T) {
 		testDay("2026-09-07", day1Start, 100, 10, "old-model"),
 		testDay("2026-09-08", day2Start, 200, 20, "old-model"),
 	)
-	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", first); err != nil {
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", first); err != nil {
 		t.Fatal(err)
 	}
 	updated := testDay("2026-09-08", day2Start, 250, 25, "old-model")
 	newSnapshotEnd := day2Start.Add(13 * time.Hour).UnixMilli()
-	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", testDaily(newSnapshotEnd, updated)); err != nil {
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", testDaily(newSnapshotEnd, updated)); err != nil {
 		t.Fatal(err)
 	}
 	reset := testDay("2026-09-08", day2Start, 50, 5, "new-model")
 	resetSnapshotEnd := day2Start.Add(14 * time.Hour).UnixMilli()
-	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", testDaily(resetSnapshotEnd, reset)); err != nil {
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", testDaily(resetSnapshotEnd, reset)); err != nil {
 		t.Fatal(err)
 	}
 	grown := testDay("2026-09-08", day2Start, 55, 6, "new-model")
 	latestSnapshotEnd := day2Start.Add(15 * time.Hour).UnixMilli()
-	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", testDaily(latestSnapshotEnd, grown)); err != nil {
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", testDaily(latestSnapshotEnd, grown)); err != nil {
 		t.Fatal(err)
 	}
 	stale := testDay("2026-09-08", day2Start, 25, 2, "stale-model")
-	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", testDaily(latestSnapshotEnd-1, stale)); err != nil {
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", testDaily(latestSnapshotEnd-1, stale)); err != nil {
 		t.Fatal(err)
 	}
 	closedCorrection := testDay("2026-09-07", day1Start, 1, 1, "incorrect-model")
-	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", testDaily(latestSnapshotEnd+1, closedCorrection)); err != nil {
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", testDaily(latestSnapshotEnd+1, closedCorrection)); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -177,7 +180,7 @@ func TestSaveDailyAccumulatesResetSegmentsAndSurvivesRestart(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	days, found, err := store.LoadDaily(ctx, "account-a", "http://account-a:4141", "ALICE", "lifetime", day2Start.Add(time.Hour))
+	days, found, err := store.LoadDaily(ctx, "account-a", "http://account-a:4141", "lifetime", day2Start.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,11 +225,11 @@ func TestSaveDailyUpdatesClosedDays(t *testing.T) {
 				original.Totals = &upstream.Totals{Costs: []upstream.Cost{}}
 				original.Models = []upstream.Model{}
 			}
-			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice",
+			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141",
 				testDaily(day1Start.Add(12*time.Hour).UnixMilli(), original)); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice",
+			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141",
 				testDaily(day2Start.Add(time.Hour).UnixMilli(), original,
 					testDay("2026-10-03", day2Start, 10, 1, "model-b"))); err != nil {
 				t.Fatal(err)
@@ -237,15 +240,15 @@ func TestSaveDailyUpdatesClosedDays(t *testing.T) {
 			latest := testDaily(day2Start.Add(2*time.Hour).UnixMilli(), corrected,
 				testDay("2026-10-03", day2Start, 20, 2, "model-b"))
 			for range 2 {
-				if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", latest); err != nil {
+				if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", latest); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice",
+			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141",
 				testDaily(day2Start.Add(90*time.Minute).UnixMilli(), original)); err != nil {
 				t.Fatal(err)
 			}
-			days, found, err := store.LoadDaily(ctx, "account-a", "http://account-a:4141", "Alice", "lifetime", day2Start.Add(3*time.Hour))
+			days, found, err := store.LoadDaily(ctx, "account-a", "http://account-a:4141", "lifetime", day2Start.Add(3*time.Hour))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -280,7 +283,7 @@ func TestSaveDailyRejectsIncompleteCurrentDetails(t *testing.T) {
 	}()
 	now := time.Date(2026, 9, 9, 12, 0, 0, 0, time.Local)
 	current := testDay("2026-09-09", time.Date(2026, 9, 9, 0, 0, 0, 0, time.Local), 100, 10, "model-a")
-	if err := store.SaveDaily(ctx, "yaml", "source-a", "http://example", "Alice", testDaily(now.UnixMilli(), current)); err != nil {
+	if err := store.SaveDaily(ctx, "yaml", "source-a", "http://example", testDaily(now.UnixMilli(), current)); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Date(2026, 9, 9, 0, 0, 0, 0, time.Local)
@@ -306,13 +309,13 @@ func TestSaveDailyRejectsIncompleteCurrentDetails(t *testing.T) {
 	for i, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			incomplete := test.change(testDay("2026-09-09", start, 110, 11, "model-a"))
-			err := store.SaveDaily(ctx, "yaml", "source-a", "http://example", "Alice", testDaily(now.Add(time.Duration(i+1)*time.Hour).UnixMilli(), incomplete))
+			err := store.SaveDaily(ctx, "yaml", "source-a", "http://example", testDaily(now.Add(time.Duration(i+1)*time.Hour).UnixMilli(), incomplete))
 			if err == nil || err.Error() != "daily usage snapshot is incomplete" {
 				t.Fatalf("incomplete snapshot error: %v", err)
 			}
 		})
 	}
-	days, found, err := store.LoadDaily(ctx, "source-a", "http://example", "Alice", "lifetime", now)
+	days, found, err := store.LoadDaily(ctx, "source-a", "http://example", "lifetime", now)
 	if err != nil || !found || len(days) != 1 || days[0].Totals.Tokens != 100 ||
 		len(days[0].Totals.Costs) != 1 || days[0].Totals.Costs[0].Nanos != 10 || len(days[0].Models) != 1 {
 		t.Fatalf("reliable snapshot changed: found=%v days=%+v err=%v", found, days, err)
@@ -333,16 +336,20 @@ func TestLoadDailyFiltersPeriodAndSource(t *testing.T) {
 	now := time.Date(2026, 9, 9, 12, 0, 0, 0, time.Local)
 	old := testDay("2026-08-01", time.Date(2026, 8, 1, 0, 0, 0, 0, time.Local), 10, 1, "model-a")
 	today := testDay("2026-09-09", time.Date(2026, 9, 9, 0, 0, 0, 0, time.Local), 20, 2, "model-a")
-	for _, name := range []string{"source-a", "source-b"} {
-		if err := store.SaveDaily(ctx, "yaml", name, "http://example", "Alice", testDaily(now.UnixMilli(), old, today)); err != nil {
-			t.Fatal(err)
-		}
+	if err := store.SaveDaily(ctx, "yaml", "Source", "http://upper", testDaily(now.UnixMilli(), old, today)); err != nil {
+		t.Fatal(err)
 	}
-	days, found, err := store.LoadDaily(ctx, "source-a", "http://example", "Alice", "today", now)
-	if err != nil || !found || len(days) != 1 || days[0].Totals.Tokens != 20 {
-		t.Fatalf("period filter: found=%v days=%+v err=%v", found, days, err)
+	other := testDay(today.Date, time.UnixMilli(today.StartMS), 50, 5, "model-b")
+	if err := store.SaveDaily(ctx, "yaml", "source", "http://lower", testDaily(now.UnixMilli(), other)); err != nil {
+		t.Fatal(err)
 	}
-	missing, found, err := store.LoadDaily(ctx, "missing", "http://missing", "Alice", "lifetime", now)
+	days, found, err := store.LoadDaily(ctx, "Source", "http://renamed", "today", now)
+	if err != nil || !found || len(days) != 1 || days[0].Totals.Tokens != 20 ||
+		len(days[0].Totals.Costs) != 1 || days[0].Totals.Costs[0].Nanos != 2 ||
+		len(days[0].Models) != 1 || days[0].Models[0].Model != "model-a" || days[0].Models[0].Costs[0].Nanos != 2 {
+		t.Fatalf("period or instance filter: found=%v days=%+v err=%v", found, days, err)
+	}
+	missing, found, err := store.LoadDaily(ctx, "missing", "http://missing", "lifetime", now)
 	if err != nil || found || missing != nil {
 		t.Fatalf("source isolation: found=%v days=%+v err=%v", found, missing, err)
 	}
@@ -360,14 +367,14 @@ func TestLoadDailyDistinguishesMissingAndEmptySnapshots(t *testing.T) {
 		}
 	}()
 	now := time.Date(2026, 9, 9, 12, 0, 0, 0, time.Local)
-	days, found, err := store.LoadDaily(ctx, "source-a", "http://example", "Alice", "lifetime", now)
+	days, found, err := store.LoadDaily(ctx, "source-a", "http://example", "lifetime", now)
 	if err != nil || found || days != nil {
 		t.Fatalf("missing snapshot: found=%v days=%+v err=%v", found, days, err)
 	}
-	if err := store.SaveDaily(ctx, "yaml", "source-a", "http://example", "Alice", testDaily(now.UnixMilli())); err != nil {
+	if err := store.SaveDaily(ctx, "yaml", "source-a", "http://example", testDaily(now.UnixMilli())); err != nil {
 		t.Fatal(err)
 	}
-	days, found, err = store.LoadDaily(ctx, "source-a", "http://example", "Alice", "lifetime", now)
+	days, found, err = store.LoadDaily(ctx, "source-a", "http://example", "lifetime", now)
 	if err != nil || !found || days == nil || len(days) != 0 {
 		t.Fatalf("empty snapshot: found=%v days=%+v err=%v", found, days, err)
 	}
@@ -395,27 +402,27 @@ func TestSourceIdentitySurvivesDiscoveryChanges(t *testing.T) {
 				}
 			}()
 			day := testDay("2026-09-09", time.Date(2026, 9, 9, 0, 0, 0, 0, time.Local), 100, 10, "model-a")
-			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", testDaily(now.UnixMilli(), day)); err != nil {
+			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", testDaily(now.UnixMilli(), day)); err != nil {
 				t.Fatal(err)
 			}
-			days, found, err := store.LoadDaily(ctx, test.yamlName, test.yamlURL, "Alice", "lifetime", now)
+			days, found, err := store.LoadDaily(ctx, test.yamlName, test.yamlURL, "lifetime", now)
 			if err != nil || !found || len(days) != 1 || days[0].Totals.Tokens != 100 {
 				t.Fatalf("history not preserved: found=%v days=%+v err=%v", found, days, err)
 			}
 			day.Totals.Tokens = 110
 			day.Totals.Input = 109
-			if err := store.SaveDaily(ctx, "yaml", test.yamlName, test.yamlURL, "Alice", testDaily(now.Add(time.Hour).UnixMilli(), day)); err != nil {
+			if err := store.SaveDaily(ctx, "yaml", test.yamlName, test.yamlURL, testDaily(now.Add(time.Hour).UnixMilli(), day)); err != nil {
 				t.Fatal(err)
 			}
-			var sources, accounts int
+			var sources, segments int
 			if err := store.db.QueryRow("SELECT COUNT(*) FROM sources").Scan(&sources); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.db.QueryRow("SELECT COUNT(*) FROM accounts").Scan(&accounts); err != nil {
+			if err := store.db.QueryRow("SELECT COUNT(*) FROM usage_segments").Scan(&segments); err != nil {
 				t.Fatal(err)
 			}
-			if sources != 1 || accounts != 1 {
-				t.Fatalf("history split: sources=%d accounts=%d", sources, accounts)
+			if sources != 1 || segments != 1 {
+				t.Fatalf("history split: sources=%d segments=%d", sources, segments)
 			}
 			var sourceType, name, normalizedURL string
 			if err := store.db.QueryRow("SELECT source_type, name, normalized_url FROM sources").Scan(&sourceType, &name, &normalizedURL); err != nil {
@@ -424,7 +431,7 @@ func TestSourceIdentitySurvivesDiscoveryChanges(t *testing.T) {
 			if sourceType != "yaml" || name != test.yamlName || normalizedURL != test.yamlURL {
 				t.Fatalf("source metadata not updated: type=%s name=%s url=%s", sourceType, name, normalizedURL)
 			}
-			days, found, err = store.LoadDaily(ctx, test.yamlName, test.yamlURL, "Alice", "lifetime", now.Add(2*time.Hour))
+			days, found, err = store.LoadDaily(ctx, test.yamlName, test.yamlURL, "lifetime", now.Add(2*time.Hour))
 			if err != nil || !found || len(days) != 1 || days[0].Totals.Tokens != 110 {
 				t.Fatalf("updated history unavailable: found=%v days=%+v err=%v", found, days, err)
 			}
@@ -445,24 +452,24 @@ func TestSourceIdentityRejectsAmbiguousMatches(t *testing.T) {
 	}()
 	now := time.Date(2026, 9, 9, 12, 0, 0, 0, time.Local)
 	day := testDay("2026-09-09", time.Date(2026, 9, 9, 0, 0, 0, 0, time.Local), 100, 10, "model-a")
-	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", testDaily(now.UnixMilli(), day)); err != nil {
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", testDaily(now.UnixMilli(), day)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveDaily(ctx, "yaml", "account-b", "http://account-b:4141", "Bob", testDaily(now.UnixMilli(), day)); err != nil {
+	if err := store.SaveDaily(ctx, "yaml", "account-b", "http://account-b:4141", testDaily(now.UnixMilli(), day)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveDaily(ctx, "yaml", "account-a", "http://account-b:4141", "Alice", testDaily(now.Add(time.Hour).UnixMilli(), day)); err == nil || err.Error() != "persisted source identity is ambiguous" {
+	if err := store.SaveDaily(ctx, "yaml", "account-a", "http://account-b:4141", testDaily(now.Add(time.Hour).UnixMilli(), day)); err == nil || err.Error() != "persisted source identity is ambiguous" {
 		t.Fatalf("ambiguous source error: %v", err)
 	}
-	var sources, accounts int
+	var sources, segments int
 	if err := store.db.QueryRow("SELECT COUNT(*) FROM sources").Scan(&sources); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.db.QueryRow("SELECT COUNT(*) FROM accounts").Scan(&accounts); err != nil {
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM usage_segments").Scan(&segments); err != nil {
 		t.Fatal(err)
 	}
-	if sources != 2 || accounts != 2 {
-		t.Fatalf("ambiguous source changed database: sources=%d accounts=%d", sources, accounts)
+	if sources != 2 || segments != 2 {
+		t.Fatalf("ambiguous source changed database: sources=%d segments=%d", sources, segments)
 	}
 }
 
@@ -488,7 +495,7 @@ func TestSaveDailyPreservesRetentionPrunedClosedBoundaryDay(t *testing.T) {
 		testDay("2026-10-02", day2Start, 500, 50, "model-a"),
 		testDay("2026-10-03", day3Start, 200, 20, "model-a"),
 	)
-	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", initial); err != nil {
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", initial); err != nil {
 		t.Fatal(err)
 	}
 
@@ -499,19 +506,19 @@ func TestSaveDailyPreservesRetentionPrunedClosedBoundaryDay(t *testing.T) {
 		testDay("2026-10-03", day3Start, 250, 25, "model-a"),
 		testDay("2026-10-04", day4Start, 400, 40, "model-b"),
 	)
-	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", afterPrune); err != nil {
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", afterPrune); err != nil {
 		t.Fatal(err)
 	}
 
 	// A snapshot containing only a pruned closed boundary day also leaves stored history intact.
 	onlyPrunedDay2 := testDay("2026-10-02", day2Start.Add(18*time.Hour), 50, 5, "model-tail")
 	onlyPrunedDay2.EndMS = day3Start.UnixMilli()
-	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice",
+	if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141",
 		testDaily(day4Start.Add(13*time.Hour).UnixMilli(), onlyPrunedDay2)); err != nil {
 		t.Fatal(err)
 	}
 
-	days, found, err := store.LoadDaily(ctx, "account-a", "http://account-a:4141", "Alice", "lifetime", day4Start.Add(14*time.Hour))
+	days, found, err := store.LoadDaily(ctx, "account-a", "http://account-a:4141", "lifetime", day4Start.Add(14*time.Hour))
 	if err != nil || !found || len(days) != 4 {
 		t.Fatalf("load after retention prune: found=%v days=%+v err=%v", found, days, err)
 	}
@@ -599,7 +606,7 @@ func TestSaveDailyHandlesRetentionPrunedMutableBoundaryDay(t *testing.T) {
 			}()
 
 			storedDay1 := testDay("2026-10-02", day1Start.Add(8*time.Hour), 100, 10, "model-a")
-			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice",
+			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141",
 				testDaily(day1Start.Add(12*time.Hour).UnixMilli(), storedDay1)); err != nil {
 				t.Fatal(err)
 			}
@@ -610,7 +617,7 @@ func TestSaveDailyHandlesRetentionPrunedMutableBoundaryDay(t *testing.T) {
 				prunedDay1,
 				testDay("2026-10-03", day2Start, 200, 20, "model-b"),
 			)
-			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", next); err != nil {
+			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", next); err != nil {
 				t.Fatal(err)
 			}
 
@@ -621,11 +628,11 @@ func TestSaveDailyHandlesRetentionPrunedMutableBoundaryDay(t *testing.T) {
 				followupDay1,
 				testDay("2026-10-03", day2Start, 250, 25, "model-b"),
 			)
-			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", "Alice", followup); err != nil {
+			if err := store.SaveDaily(ctx, "docker", "account-a", "http://account-a:4141", followup); err != nil {
 				t.Fatal(err)
 			}
 
-			days, found, err := store.LoadDaily(ctx, "account-a", "http://account-a:4141", "Alice", "lifetime", day2Start.Add(15*time.Hour))
+			days, found, err := store.LoadDaily(ctx, "account-a", "http://account-a:4141", "lifetime", day2Start.Add(15*time.Hour))
 			if err != nil || !found || len(days) != 2 {
 				t.Fatalf("load after mutable prune: found=%v days=%+v err=%v", found, days, err)
 			}
@@ -639,6 +646,32 @@ func TestSaveDailyHandlesRetentionPrunedMutableBoundaryDay(t *testing.T) {
 			var segments int
 			if err := store.db.QueryRow("SELECT COUNT(*) FROM usage_segments").Scan(&segments); err != nil || segments != tc.wantSegments {
 				t.Fatalf("usage segments: count=%d want=%d err=%v", segments, tc.wantSegments, err)
+			}
+		})
+	}
+}
+
+func TestOpenRejectsUnsupportedSchemaVersions(t *testing.T) {
+	for _, version := range []int{1, 2, 4} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "dashboard.sqlite")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, execErr := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", version))
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if execErr != nil {
+				t.Fatal(execErr)
+			}
+			store, err := Open(path)
+			if store != nil {
+				_ = store.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("unsupported database schema version %d (expected 3)", version)) {
+				t.Fatalf("schema version %d: %v", version, err)
 			}
 		})
 	}

@@ -42,7 +42,7 @@ func run() error {
 	}()
 	up := upstream.New(cfg.RequestTimeout, cfg.MaxConcurrency)
 	defer up.Close()
-	service := &dashboard.Service{Discovery: &discovery.Discoverer{File: cfg.EndpointsFile, Image: cfg.DockerImage, Timeout: cfg.RequestTimeout, Docker: docker}, Upstream: up, AccountAliases: aliases}
+	service := &dashboard.Service{Discovery: &discovery.Discoverer{File: cfg.EndpointsFile, Image: cfg.DockerImage, Timeout: cfg.RequestTimeout, Docker: docker}, Upstream: up, AccountAliases: aliases, SyncInterval: cfg.SyncInterval}
 	var history *sqlitestore.Store
 	if cfg.PersistenceEnabled {
 		history, err = sqlitestore.Open(cfg.DatabasePath)
@@ -69,7 +69,7 @@ func run() error {
 		ticker := time.NewTicker(cfg.SyncInterval)
 		defer ticker.Stop()
 		for {
-			failures, _ := service.Sync(ctx, "")
+			failures, _ := service.Sync(ctx, "", "")
 			if ctx.Err() != nil {
 				return
 			}

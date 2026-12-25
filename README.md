@@ -1,15 +1,11 @@
 # Copilot API Dashboard
 
-A read-only usage dashboard for multiple [Copilot API](https://github.com/caozhiyuan/copilot-api) instances and accounts. View quotas, tokens, requests, costs, and cache hit rate, with daily trends and model breakdowns. Select an account to browse its supported models, copy model IDs, and inspect request events. Account and period views can be bookmarked.
+A read-only dashboard for [Copilot API](https://github.com/caozhiyuan/copilot-api) instances. Track GitHub Copilot billing-cycle quotas by account, explore local tokens and requests by proxy instance, and inspect an instance's model catalog and live request events.
 
-[Docker](#docker) · [Binary](#binary) · [Configuration](#configuration) · [Development](#development)
+[Docker](#docker) · [Binary](#binary) · [Configuration](#configuration) · [Using the dashboard](#using-the-dashboard) · [API](#api) · [Development](#development)
 
 > [!WARNING]
 > The dashboard has no authentication. Docker discovery requires access to the Docker socket. Expose the dashboard only on a trusted network or behind an authenticating proxy.
-
-<p align="center">
-  <a href="docs/images/dashboard-overview.png"><img src="docs/images/dashboard-overview.png" alt="Copilot API Dashboard overview" height="360"></a>
-</p>
 
 ## Docker
 
@@ -76,7 +72,7 @@ Open <http://127.0.0.1:9000>.
 
 Docker discovery reads `/var/run/docker.sock`, matches `COPILOT_API_DASHBOARD_DOCKER_IMAGE` exactly, and connects to `http://<container-name>:4141`. It reads the API key only from the container's `COPILOT_API_KEY` environment variable. The dashboard must be able to resolve and reach those container names.
 
-If an instance stores its key in a configuration file, uses a different address, or isolates per-key usage (`auth.isolateApiKeyUsage`), add a YAML endpoint. Copy [`config/endpoints.example.yaml`](config/endpoints.example.yaml) to `config/endpoints.yaml` and edit it. Use either `api_key_env` or `api_key`; omit both for an unauthenticated endpoint. When `auth.isolateApiKeyUsage` is enabled on Copilot API, regular API keys cannot read `/usage` and receive only per-key token usage; point the YAML endpoint at the instance's `/admin` path (for example `http://<host>:4141/admin`) with its `auth.adminApiKey`. A YAML entry takes precedence over a discovered container with the same name or normalized URL, and keeping the container's `name` preserves persisted history.
+If an instance stores its key in a configuration file, uses a different address, or isolates per-key usage (`auth.isolateApiKeyUsage`), add a YAML endpoint. Copy [`config/endpoints.example.yaml`](config/endpoints.example.yaml) to `config/endpoints.yaml` and edit it. Use either `api_key_env` or `api_key`; omit both for an unauthenticated endpoint. When `auth.isolateApiKeyUsage` is enabled on Copilot API, regular API keys cannot read `/usage` and receive only per-key token usage; point the YAML endpoint at the instance's `/admin` path (for example `http://<host>:4141/admin`) with its `auth.adminApiKey`. A YAML entry takes precedence over a discovered container with the same exact name or normalized URL. Instance names are case-sensitive. YAML names must be nonempty, have no surrounding whitespace or embedded tabs or line breaks, and be at most 256 bytes.
 
 Unless `COPILOT_API_DASHBOARD_ENDPOINTS_FILE` is set, the dashboard uses `config/endpoints.yaml` from its working directory if present, otherwise `/config/endpoints.yaml`. A missing endpoint file is skipped.
 
@@ -88,23 +84,21 @@ Copy [`config/account-aliases.example.yaml`](config/account-aliases.example.yaml
 
 The dashboard looks for `config/account-aliases.yaml`, then `/config/account-aliases.yaml`. If neither file exists, it uses account logins. Set `COPILOT_API_DASHBOARD_ACCOUNT_ALIASES_FILE` to choose another path or to an empty string to disable names. For Docker, mount the file at `/config/account-aliases.yaml`.
 
-The file is read at startup; restart after editing it. Invalid aliases or an explicitly configured missing file prevent startup. Press `d` while the Accounts table is visible to toggle display names. Account selection, URLs, and queries keep using logins.
+The file is read at startup; restart after editing it. Invalid aliases or an explicitly configured missing file prevent startup. Press `d` to toggle display names in the GitHub Accounts table, the Proxy Instances table, and the account identity bar. Account selection and URLs use the GitHub login.
 
 ### Data refresh
 
-The dashboard keeps an in-memory snapshot of the discovered accounts with their plans, quotas, and supported models. Without persistence, the snapshot also holds token usage for every period. It takes the snapshot at startup, every `COPILOT_API_DASHBOARD_SYNC_INTERVAL`, and when you click Refresh. Page loads and filter changes are served from the snapshot instead of waiting for every Copilot API instance to query GitHub, so the data can be up to about one interval old. The update time is shown above the usage summary.
+The dashboard collects `/usage` and `/models` once per discovered endpoint in each snapshot. In memory-only mode, the same round collects local daily usage for all six periods. Snapshots run at startup, every `COPILOT_API_DASHBOARD_SYNC_INTERVAL`, and on **Refresh**. Endpoint file and container changes appear after the next refresh, and the top bar shows the snapshot time and sync interval.
 
-The dashboard reads the model catalog from `/models` and confirms the active account through `/usage` after that read and any in-memory token usage reads. An endpoint's models and usage are kept when the login matches the previous snapshot's last observation. When there is no previous observation for the endpoint, the dashboard also reads `/usage` before reading those datasets. If the login changes, the dashboard retries once. A second change makes the models and in-memory usage unavailable until the next snapshot. After a switch, the dashboard lists the endpoint's new account. Instance-wide token usage is attributed to the active account reported by `/usage`, including when an instance balances requests across multiple Copilot accounts. Confirming the account adds about one GitHub round trip to Refresh.
-
-Request events are read on each request and returned only if the endpoint still reports the selected account afterwards, which also takes one GitHub round trip. If the endpoint now serves another account, the dashboard takes a new snapshot and reads the events from wherever the account is found.
-
-Changes to the endpoint file or to containers appear in the next snapshot. When a snapshot read fails, its data stays unavailable until the next snapshot. Model catalog errors appear in the single-account view. Click Refresh to retry.
+The GitHub account list groups successful quota reads by case-insensitive login. When several instances report one login, the account uses the first quota response in discovery order (YAML before Docker, then normalized URL and name). Each instance contributes its own telemetry. If `/usage` fails, the instance stays selectable with any available telemetry, models, and live events.
 
 ### Usage history
 
-By default, token usage comes from the in-memory snapshot (see [Data refresh](#data-refresh)). Set `COPILOT_API_DASHBOARD_PERSISTENCE_ENABLED=true` to keep daily tokens, requests, models, and costs in SQLite instead. For the binary, set `COPILOT_API_DASHBOARD_DATABASE_PATH` to a writable path such as `./data/dashboard.sqlite`. For Docker, mount `/data`. In Compose, uncomment the persistence settings and the data volume mount.
+By default, telemetry comes from the in-memory snapshot. Set `COPILOT_API_DASHBOARD_PERSISTENCE_ENABLED=true` to archive daily tokens, requests, model usage, and estimated costs in SQLite. For the binary, set `COPILOT_API_DASHBOARD_DATABASE_PATH` to a writable path such as `./data/dashboard.sqlite`. For Docker, mount `/data`. In Compose, uncomment the persistence settings and the data volume mount.
 
-History syncs with each snapshot. After reading an account's usage, the dashboard confirms the account again and does not store the usage if it changed. Dates dropped or partially truncated at the start of `lifetime` by Copilot API's retention pruning remain stored as previously recorded.
+SQLite schema v3 stores history per proxy instance, identified by exact name or normalized URL. Retaining either identifier preserves history across discovery changes, provided they resolve to the same stored source. History follows the instance when its active GitHub login changes. Each sync reads the instance's lifetime telemetry, including when its quota request fails. The archive preserves recorded days when the proxy drops or truncates them through retention pruning.
+
+Existing databases with a nonzero schema version other than 3 are rejected at startup. Configure a new database path for schema v3.
 
 ### Environment variables
 
@@ -125,10 +119,25 @@ History syncs with each snapshot. After reading an account's usage, the dashboar
 
 With `COPILOT_API_DASHBOARD_BASE_PATH=/dashboard`, open `/dashboard/` and configure your reverse proxy to preserve that prefix.
 
-## Metrics
+## Using the dashboard
 
-- Cache hit rate: cache read / (input + cache read + cache creation) tokens. All-account values combine counts before dividing.
-- Request outcome (`Completed`, `Cancelled`, `Error`): HTTP/body completion. `Completed` does not guarantee that the model call succeeded.
+- **Official GitHub Quotas** shows the account's plan, quota counters, and reset date for the current billing cycle. The telemetry period does not affect quotas.
+- **Proxy Local Telemetry** shows traffic routed through the discovered proxies for the selected period. Costs are estimates calculated from proxy pricing configuration. Cache hit rate divides cache-read tokens by the sum of input, cache-read, and cache-creation tokens. Combined scopes sum those counters before dividing.
+- **Live from Proxy** shows the model catalog and request logs for one instance. Select a bound instance when an account has several. **Reload** fetches the first page of events directly from that proxy. Live logs can contain requests newer than the telemetry snapshot or fewer requests than the archive because of proxy retention. The dashboard displays a notice when the counts differ.
+
+The **Scope** selector supports All, GitHub Accounts, and Proxy Instances. Bookmark `?account=<login>&period=<period>` or `?instance=<name>&period=<period>`. Request outcomes describe HTTP response completion. A completed response can still contain a model error.
+
+## API
+
+All paths are relative to the configured base path.
+
+| Method and path | Query parameters | Response |
+| --- | --- | --- |
+| `GET /api/v1/dashboard` | Optional `period` and at most one of `account` or `instance` | Scope and snapshot metadata, full GitHub account and proxy instance lists, scoped telemetry, and a model catalog when one instance is selected |
+| `GET /api/v1/events` | Required `instance`, optional `period`, `page` (default 1), and `page_size` (default 20, max 100) | Live events, fetch metadata, and errors for the requested instance |
+| `POST /api/v1/sync` | At most one of `account` or `instance` | Refreshes the snapshot and, with persistence enabled, archives telemetry for the selected scope |
+
+Periods are `today`, `this_week`, `last_7_days`, `this_month`, `last_30_days` (default), and `lifetime`. Account lookups are case-insensitive and instance lookups are case-sensitive. Invalid parameters return HTTP 400. A scope missing from discovery returns HTTP 404.
 
 ## Development
 
@@ -139,6 +148,7 @@ Configure `config/endpoints.yaml` and export its API key as shown under [Binary]
 ```sh
 TZ=Asia/Shanghai COPILOT_API_DASHBOARD_LISTEN_ADDR=127.0.0.1:9000 make run
 make check                  # Go format check, lint, tests, and build
+go test -race ./...
 node --test web/app.test.cjs # frontend tests (separate from make check)
 ```
 

@@ -23,46 +23,68 @@
   </header>
   <main class="shell">
     <form id="controls" class="controls">
-      <div><label for="account">Account</label><select id="account" name="account"><option value="">All accounts</option></select></div>
-      <div><label for="period">Period</label><select id="period" name="period">
-        <option value="today">Today</option><option value="this_week">This week</option>
-        <option value="last_7_days">Last 7 days</option><option value="this_month">This month</option>
-        <option value="last_30_days" selected>Last 30 days</option><option value="lifetime">Lifetime</option>
-      </select></div>
+      <div><label for="scope">Scope</label><select id="scope" name="scope"><option value="">All</option><optgroup label="GitHub Accounts"></optgroup><optgroup label="Proxy Instances"></optgroup></select></div>
       <button class="primary" type="submit" id="refresh">Refresh</button>
+      <span class="muted" id="snapshot-status" role="status"></span>
     </form>
     <div id="errors-alert" class="alert" hidden></div>
     <p id="announcement" class="sr-only" role="status" aria-live="polite"></p>
     <div id="content" tabindex="-1" aria-busy="true">
-      <section id="identity" aria-label="Account details" hidden></section>
-      <section id="quotas" class="quota-grid" aria-label="Account quotas" hidden></section>
-      <section aria-labelledby="summary-title"><div class="section-header"><h2 id="summary-title">Usage summary</h2><span class="muted" id="updated"></span></div><div id="metrics" class="metrics"><p class="empty">Loading usage…</p></div></section>
-      <section id="trend-section" class="panel" aria-labelledby="trend-title"><div class="panel-header"><h2 id="trend-title">Daily usage</h2><span class="muted">Total tokens</span></div><div id="trend"><p class="empty">Loading daily usage…</p></div></section>
-      <section class="panel" aria-labelledby="models-title"><div class="panel-header"><h2 id="models-title">Model breakdown</h2></div><div id="models"><p class="empty">Loading models…</p></div></section>
-      <section id="supported-models-section" class="panel" aria-labelledby="supported-models-title" hidden>
-        <div class="panel-header">
-          <div class="panel-title-group">
-            <h2 id="supported-models-title">Supported models</h2>
-            <span class="muted" id="supported-models-count"></span>
-          </div>
-          <button type="button" id="supported-models-toggle" class="panel-toggle" aria-expanded="true" aria-controls="supported-models-body">Hide</button>
-        </div>
-        <div id="supported-models-body">
-          <div id="supported-models-toolbar" class="models-toolbar" hidden>
-            <label class="sr-only" for="supported-models-filter">Filter supported models</label>
-            <input type="search" id="supported-models-filter" placeholder="Filter models…" autocomplete="off" spellcheck="false">
-            <span class="muted" id="supported-models-match"></span>
-          </div>
-          <div id="supported-models"></div>
-        </div>
+      <section class="domain" aria-labelledby="github-title">
+        <div class="section-header"><h2 id="github-title">Official GitHub Quotas</h2><div class="badges"><span class="badge">GitHub API</span><span class="badge">Billing cycle · Not affected by period filter</span></div></div>
+        <div id="identity" class="identity" hidden></div>
+        <div id="quotas" class="quota-grid" aria-label="Account quotas" hidden></div>
+        <section id="accounts-section" class="panel" aria-labelledby="accounts-title"><div class="panel-header"><h3 id="accounts-title">GitHub Accounts</h3></div><div id="accounts"><p class="empty">Loading accounts…</p></div></section>
       </section>
-      <section id="accounts-section" class="panel" aria-labelledby="accounts-title"><div class="panel-header"><h2 id="accounts-title">Accounts</h2></div><div id="accounts"><p class="empty">Loading accounts…</p></div></section>
+      <section class="domain" aria-labelledby="telemetry-title">
+        <div class="section-header">
+          <div>
+            <div class="panel-title-group"><h2 id="telemetry-title">Proxy Local Telemetry</h2><div class="badges"><span class="badge" id="telemetry-source" hidden></span><span class="badge" id="telemetry-timezone" hidden></span></div></div>
+            <p class="domain-note muted">Traffic routed through discovered Copilot API proxies only. Excludes direct IDE/CLI usage on GitHub.</p>
+          </div>
+          <div><label for="period">Period</label><select id="period" name="period">
+            <option value="today">Today</option><option value="this_week">This week</option>
+            <option value="last_7_days">Last 7 days</option><option value="this_month">This month</option>
+            <option value="last_30_days" selected>Last 30 days</option><option value="lifetime">Lifetime</option>
+          </select></div>
+        </div>
+        <div id="metrics" class="metrics"><p class="empty">Loading usage…</p></div>
+        <section id="instances-section" class="panel" aria-labelledby="instances-title"><div class="panel-header"><h3 id="instances-title">Proxy Instances</h3></div><div id="instances"></div></section>
+        <section id="trend-section" class="panel" aria-labelledby="trend-title"><div class="panel-header"><h3 id="trend-title">Daily usage</h3><span class="muted">Total tokens</span></div><div id="trend"><p class="empty">Loading daily usage…</p></div></section>
+        <section class="panel" aria-labelledby="models-title"><div class="panel-header"><h3 id="models-title">Model breakdown</h3></div><div id="models"><p class="empty">Loading models…</p></div></section>
+      </section>
+      <section id="live-section" class="domain" aria-labelledby="live-title" hidden>
+        <div class="section-header"><h2 id="live-title">Live from Proxy</h2><span class="badge" id="live-instance" hidden></span></div>
+        <div id="live-selector" class="panel live-selector" hidden></div>
+        <section id="supported-models-section" class="panel" aria-labelledby="supported-models-title" hidden>
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <h3 id="supported-models-title">Proxy Models</h3>
+              <span class="badge">Proxy /models</span>
+              <span class="muted" id="supported-models-count"></span>
+            </div>
+            <button type="button" id="supported-models-toggle" class="panel-toggle" aria-expanded="true" aria-controls="supported-models-body">Hide</button>
+          </div>
+          <div id="supported-models-body">
+            <div id="supported-models-toolbar" class="models-toolbar" hidden>
+              <label class="sr-only" for="supported-models-filter">Filter proxy models</label>
+              <input type="search" id="supported-models-filter" placeholder="Filter models…" autocomplete="off" spellcheck="false">
+              <span class="muted" id="supported-models-match"></span>
+            </div>
+            <div id="supported-models"></div>
+          </div>
+        </section>
+        <section id="events-section" class="panel" aria-labelledby="events-title" hidden>
+          <div class="panel-header">
+            <div class="panel-title-group"><h3 id="events-title">Request Events</h3><span class="badge">Live · Proxy Local Logs</span><span class="badge" id="events-period"></span></div>
+            <div class="events-actions"><span class="muted" id="events-count"></span><span class="muted" id="events-fetched"></span><button type="button" id="reload-events" class="panel-toggle">Reload</button></div>
+          </div>
+          <p id="events-mismatch" class="events-notice" role="status" hidden></p>
+          <div id="events" aria-busy="false"></div>
+          <nav class="pagination" aria-label="Event pagination"><span id="page-label" aria-live="polite"></span><div><button type="button" id="previous" disabled>Previous</button><button type="button" id="next" disabled>Next</button></div></nav>
+        </section>
+      </section>
     </div>
-    <section id="events-section" class="panel" aria-labelledby="events-title" hidden>
-      <div class="panel-header"><h2 id="events-title">Request events</h2><span class="muted" id="events-count"></span></div>
-      <div id="events" aria-busy="false"></div>
-      <nav class="pagination" aria-label="Event pagination"><span id="page-label" aria-live="polite"></span><div><button type="button" id="previous" disabled>Previous</button><button type="button" id="next" disabled>Next</button></div></nav>
-    </section>
     <section id="errors-section" class="panel errors" aria-labelledby="errors-title" hidden><div class="panel-header"><h2 id="errors-title">Data source errors</h2></div><div id="errors"></div></section>
     <noscript><p class="empty">Enable JavaScript to view usage.</p></noscript>
   </main>

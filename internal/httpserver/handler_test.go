@@ -36,7 +36,14 @@ func TestRoutesAndValidation(t *testing.T) {
 		{"/unknown", 404, "text/plain"}, {"/api/v1/unknown", 404, "text/plain"}, {"/index.html", 404, "text/plain"}, {"/nested/app.js", 404, "text/plain"}, {"/app.js/", 404, "text/plain"},
 		{"/api/v1/dashboard", 200, "application/json"}, {"/api/v1/dashboard?period=bad", 400, "application/json"}, {"/api/v1/dashboard?period=", 400, "application/json"}, {"/api/v1/dashboard?account=", 400, "application/json"},
 		{"/api/v1/dashboard?account=missing", 404, "application/json"}, {"/api/v1/dashboard?period=today&period=lifetime", 400, "application/json"}, {"/api/v1/dashboard?period=%zz", 400, "application/json"}, {"/api/v1/dashboard?page=1", 400, "application/json"},
-		{"/api/v1/events", 400, "application/json"}, {"/api/v1/events?account=missing", 404, "application/json"}, {"/api/v1/events?account=a&page=0", 400, "application/json"}, {"/api/v1/events?account=a&page_size=101", 400, "application/json"}, {"/api/v1/events?account=a&page=2x", 400, "application/json"}, {"/api/v1/events?account=a&page_size=", 400, "application/json"},
+		{"/api/v1/events", 400, "application/json"}, {"/api/v1/events?account=missing", 400, "application/json"}, {"/api/v1/events?instance=a&page=0", 400, "application/json"}, {"/api/v1/events?instance=a&page_size=101", 400, "application/json"}, {"/api/v1/events?instance=a&page=2x", 400, "application/json"}, {"/api/v1/events?instance=a&page_size=", 400, "application/json"},
+		{"/api/v1/dashboard?account=a&instance=b", 400, "application/json"},
+		{"/api/v1/dashboard?instance=+p", 400, "application/json"},
+		{"/api/v1/dashboard?instance=p%09x", 400, "application/json"},
+		{"/api/v1/dashboard?instance=missing", 404, "application/json"},
+		{"/api/v1/events?instance=missing", 404, "application/json"},
+		{"/api/v1/events?instance=a&account=b", 400, "application/json"},
+		{"/api/v1/events?instance=a&instance=b", 400, "application/json"},
 		{"/api/v1/sync", 405, "text/plain"},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
@@ -69,6 +76,15 @@ func TestRoutesAndValidation(t *testing.T) {
 	if w.Code != 400 {
 		t.Fatalf("sync query validation: %d %s", w.Code, w.Body.String())
 	}
+	for query, status := range map[string]int{
+		"account=a&instance=b": 400, "instance=p%0D": 400, "instance=" + strings.Repeat("a", 257): 400, "instance=missing": 404,
+	} {
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/sync?"+query, nil))
+		if w.Code != status {
+			t.Fatalf("sync query %q: %d %s", query, w.Code, w.Body.String())
+		}
+	}
 	w = httptest.NewRecorder()
 	crossSite := httptest.NewRequest("POST", "/api/v1/sync", nil)
 	crossSite.Header.Set("Sec-Fetch-Site", "cross-site")
@@ -78,19 +94,11 @@ func TestRoutesAndValidation(t *testing.T) {
 	}
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/dashboard", nil))
-	var got struct {
-		Data struct {
-			Period   string `json:"period"`
-			Accounts []any  `json:"accounts"`
-			Totals   any    `json:"totals"`
-			Days     any    `json:"days"`
-		}
-		Errors []any
-	}
+	var got dashboard.Response
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Data.Period != "last_30_days" || got.Data.Accounts == nil || got.Errors == nil || got.Data.Totals != nil || got.Data.Days != nil || w.Header().Get("Cache-Control") != "no-store" {
+	if got.Data.Meta.Period != "last_30_days" || got.Data.GitHubAccounts == nil || got.Data.ProxyInstances == nil || got.Errors == nil || got.Data.Telemetry.Totals != nil || got.Data.Telemetry.Days != nil || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("empty response: %s", w.Body.String())
 	}
 }
@@ -162,24 +170,18 @@ func TestHTTPVerticalSlice(t *testing.T) {
 			t.Errorf("close dashboard response body: %v", err)
 		}
 	}()
-	var out struct {
-		Data struct {
-			dashboard.Data
-			SupportedModels json.RawMessage `json:"supported_models"`
-		} `json:"data"`
-		Errors []discovery.Failure `json:"errors"`
-	}
+	var out dashboard.Response
 	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
 		t.Fatal(err)
 	}
-	if res.StatusCode != 200 || out.Data.Totals.Tokens != 180 || len(out.Errors) != 1 || out.Errors[0].Target != "failed" || out.Errors[0].Message != "upstream returned HTTP 503" {
+	if res.StatusCode != 200 || out.Data.Telemetry.Totals.Tokens != 180 || len(out.Errors) != 2 || out.Errors[0].Target != "failed" || out.Errors[0].Message != "upstream returned HTTP 503" {
 		t.Fatalf("dashboard: %+v", out)
 	}
-	if len(out.Data.Accounts) != 1 || out.Data.Accounts[0].Login != "Account-A" || out.Data.Accounts[0].DisplayName != "Display Account" {
-		t.Fatalf("account identity and display name: %+v", out.Data.Accounts)
+	if len(out.Data.GitHubAccounts) != 1 || out.Data.GitHubAccounts[0].Login != "Account-A" || out.Data.GitHubAccounts[0].DisplayName != "Display Account" {
+		t.Fatalf("account identity and display name: %+v", out.Data.GitHubAccounts)
 	}
-	if string(out.Data.SupportedModels) != "null" {
-		t.Fatalf("all accounts supported_models: %s", out.Data.SupportedModels)
+	if out.Data.ProxyModels != nil || len(out.Data.ProxyInstances) != 2 || out.Data.ProxyInstances[0].Reachable {
+		t.Fatalf("all-scope models or instances: %+v", out.Data)
 	}
 	encoded, _ := json.Marshal(out)
 	if strings.Contains(string(encoded), "private-test-key") {
@@ -198,11 +200,11 @@ func TestHTTPVerticalSlice(t *testing.T) {
 	if err := json.NewDecoder(selected.Body).Decode(&one); err != nil {
 		t.Fatal(err)
 	}
-	models := one.Data.SupportedModels
+	models := one.Data.ProxyModels
 	if selected.StatusCode != 200 || len(models) != 3 || models[2] != (upstream.CatalogModel{ID: "provider/model-c", OwnedBy: "provider"}) {
 		t.Fatalf("single account models: status=%d models=%+v", selected.StatusCode, models)
 	}
-	res2, err := http.Get(srv.URL + "/api/v1/events?account=account-a&page=2&page_size=1")
+	res2, err := http.Get(srv.URL + "/api/v1/events?instance=healthy&page=2&page_size=1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +217,7 @@ func TestHTTPVerticalSlice(t *testing.T) {
 	if err := json.NewDecoder(res2.Body).Decode(&events); err != nil {
 		t.Fatal(err)
 	}
-	if res2.StatusCode != 200 || events.Data.Page != 2 || events.Data.PageSize != 1 || events.Data.Items[0].Cost.Nanos != 123 || len(events.Errors) != 1 {
+	if res2.StatusCode != 200 || events.Data.Page != 2 || events.Data.PageSize != 1 || events.Data.Items[0].Cost.Nanos != 123 || events.Errors == nil || len(events.Errors) != 0 || events.Meta.Source != "proxy_live" || events.Meta.FetchedAtMS <= 0 || events.Meta.Timezone == "" {
 		t.Fatalf("events: %+v", events)
 	}
 	if event := events.Data.Items[0]; event.DurationMS == nil || *event.DurationMS != 1234.5 || event.Outcome == nil || *event.Outcome != "completed" {

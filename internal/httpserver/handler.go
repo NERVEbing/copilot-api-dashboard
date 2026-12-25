@@ -28,71 +28,70 @@ func invalid(w http.ResponseWriter, message string) {
 	}{Errors: []discovery.Failure{{Target: "request", Operation: "validation", Message: message}}})
 }
 
-func validAccount(login string) bool {
-	return login != "" && strings.TrimSpace(login) == login && !strings.ContainsAny(login, "\r\n\t") && len(login) <= 256
+type parameters struct {
+	period, account, instance string
+	page, size                int
 }
 
-func params(r *http.Request, events bool) (string, string, int, int, string) {
+func parseParams(r *http.Request, withPeriod, events bool) (parameters, string) {
+	p := parameters{period: "last_30_days", page: 1, size: 20}
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		return "", "", 0, 0, "invalid query string"
+		return p, "invalid query string"
 	}
 	for key, values := range q {
 		if len(values) != 1 {
-			return "", "", 0, 0, "query parameters must occur once"
+			return p, "query parameters must occur once"
 		}
-		pagination := events && (key == "page" || key == "page_size")
-		if key != "period" && key != "account" && !pagination {
-			return "", "", 0, 0, "unknown query parameter"
+		switch key {
+		case "instance":
+		case "account":
+			if events {
+				return p, "unknown query parameter"
+			}
+		case "period":
+			if !withPeriod {
+				return p, "unknown query parameter"
+			}
+		case "page", "page_size":
+			if !events {
+				return p, "unknown query parameter"
+			}
+		default:
+			return p, "unknown query parameter"
 		}
 	}
-	period := q.Get("period")
-	if !q.Has("period") {
-		period = "last_30_days"
+	if q.Has("account") && q.Has("instance") {
+		return p, "account and instance are mutually exclusive"
 	}
-	if !upstream.ValidPeriod(period) {
-		return "", "", 0, 0, "invalid period"
+	p.account, p.instance = q.Get("account"), q.Get("instance")
+	if q.Has("account") && !discovery.ValidName(p.account) {
+		return p, "invalid account"
 	}
-	login := q.Get("account")
-	if (q.Has("account") || events) && !validAccount(login) {
-		return "", "", 0, 0, "invalid account"
+	if (q.Has("instance") || events) && !discovery.ValidName(p.instance) {
+		return p, "invalid instance"
 	}
-	page, size := 1, 20
-	for key, dst := range map[string]*int{"page": &page, "page_size": &size} {
+	if q.Has("period") {
+		p.period = q.Get("period")
+		if !upstream.ValidPeriod(p.period) {
+			return p, "invalid period"
+		}
+	}
+	for key, dst := range map[string]*int{"page": &p.page, "page_size": &p.size} {
 		if !q.Has(key) {
 			continue
 		}
 		value := q.Get(key)
 		if value == "" || strings.IndexFunc(value, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
-			return "", "", 0, 0, "invalid pagination"
+			return p, "invalid pagination"
 		}
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 1 || (key == "page_size" && n > 100) {
-			return "", "", 0, 0, "invalid pagination"
+			return p, "invalid pagination"
 		}
 		*dst = n
 	}
-	return period, login, page, size, ""
-}
-
-func syncAccount(r *http.Request) (string, string) {
-	q, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		return "", "invalid query string"
-	}
-	for key, values := range q {
-		if key != "account" {
-			return "", "unknown query parameter"
-		}
-		if len(values) != 1 {
-			return "", "query parameters must occur once"
-		}
-	}
-	login := q.Get("account")
-	if q.Has("account") && !validAccount(login) {
-		return "", "invalid account"
-	}
-	return login, ""
+	return p, ""
 }
 
 func New(service *dashboard.Service, basePath string) http.Handler {
@@ -144,12 +143,12 @@ func New(service *dashboard.Service, basePath string) http.Handler {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
-			login, err := syncAccount(r)
+			p, err := parseParams(r, false, false)
 			if err != "" {
 				invalid(w, err)
 				return
 			}
-			failures, found := service.Sync(r.Context(), login)
+			failures, found := service.Sync(r.Context(), p.account, p.instance)
 			status := http.StatusOK
 			if !found {
 				status = http.StatusNotFound
@@ -174,17 +173,17 @@ func New(service *dashboard.Service, basePath string) http.Handler {
 			writeJSON(w, 200, map[string]bool{"ok": true})
 			return
 		}
-		period, login, page, size, err := params(r, requestPath == "/api/v1/events")
+		p, err := parseParams(r, true, requestPath == "/api/v1/events")
 		if err != "" {
 			invalid(w, err)
 			return
 		}
 		if requestPath == "/api/v1/events" {
-			result, status := service.Events(r.Context(), login, period, page, size)
+			result, status := service.Events(r.Context(), p.instance, p.period, p.page, p.size)
 			writeJSON(w, status, result)
 			return
 		}
-		result, found := service.Dashboard(r.Context(), period, login)
+		result, found := service.Dashboard(r.Context(), p.period, p.account, p.instance)
 		status := 200
 		if !found {
 			status = 404

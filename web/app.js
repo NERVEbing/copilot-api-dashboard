@@ -9,24 +9,25 @@ function tokens(value) {
   return numeric(value) ? escapeHTML(compact.format(value)) : "—";
 }
 const empty = (message = "—") => `<p class="empty">${escapeHTML(message)}</p>`;
-const periods = ["today", "this_week", "last_7_days", "this_month", "last_30_days", "lifetime"];
+const periods = { today: "Today", this_week: "This week", last_7_days: "Last 7 days", this_month: "This month", last_30_days: "Last 30 days", lifetime: "Lifetime" };
 const defaultPeriod = "last_30_days";
 const timeZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
 const themeKey = "copilot-api-dashboard:theme";
 const themeNames = { auto: "Auto", light: "Light", dark: "Dark" };
 const themes = Object.keys(themeNames);
-const state = { account: "", period: defaultPeriod, page: 1, totalPages: 1, dashboardErrors: [], eventErrors: [], showAccountNames: false, supportedModelsOpen: true, supportedModelsQuery: "" };
+const state = { account: "", instance: "", liveInstance: null, period: defaultPeriod, page: 1, totalPages: 1, dashboardErrors: [], eventErrors: [], showAccountNames: false, supportedModelsOpen: true, supportedModelsQuery: "" };
 let dashboardController;
 let eventsController;
 let refreshID = 0;
 let chartDays = null;
-let hasAccountAliases = false;
+let accountLabels = new Map();
+let liveTotals = null;
 let shownEvents = "";
 let currentSupportedModels = null;
-let lastSupportedModelsAccount = "";
+let lastModelInstance = "";
 const copyTimers = new WeakMap();
 const tableViews = new Map();
-const sorts = { accounts: { column: 3, direction: -1 }, models: { column: 6, direction: -1 }, days: { column: 0, direction: 1 } };
+const sorts = { accounts: { column: 3, direction: -1 }, instances: { column: 0, direction: 1 }, models: { column: 6, direction: -1 }, days: { column: 0, direction: 1 } };
 
 function cacheHitRate(usage) {
   const counts = [usage?.input_tokens, usage?.cache_read_input_tokens, usage?.cache_creation_input_tokens];
@@ -65,23 +66,22 @@ function money(costs) {
   }).join("");
 }
 
-function headerCell(label, index, sortID, disabledCost, className = "", attributes = "") {
+function headerCell(label, index, sortID, disabled, className = "", attributes = "") {
   const sort = sorts[sortID];
-  const disabled = label === "Cost" && disabledCost;
   const active = sort && !disabled && sort.column === index;
   const content = sort ? `<button type="button" class="sort" data-sort="${sortID}" data-column="${index}"${disabled ? ' disabled title="Cost sorting requires a single currency"' : ""}>${escapeHTML(label)} <span aria-hidden="true">${disabled ? "" : active ? sort.direction === 1 ? "↑" : "↓" : "↕"}</span></button>` : escapeHTML(label);
   return `<th scope="col"${attributes}${sort ? ` aria-sort="${active ? sort.direction === 1 ? "ascending" : "descending" : "none"}"` : ""}${className ? ` class="${className}"` : ""}>${content}</th>`;
 }
 
-function table(label, headers, rows, sortID, disabledCost = false) {
-  const cells = headers.map((header, index) => headerCell(header, index, sortID, disabledCost, index && !["Model", "Plan", "Endpoint", "Outcome", "Target", "Operation", "Error"].includes(header) ? "number" : "", header === "Outcome" ? ' title="HTTP/body completion. Completed does not certify model success."' : "")).join("");
+function table(label, headers, rows, sortID, disabledColumn = -1) {
+  const cells = headers.map((header, index) => headerCell(header, index, sortID, index === disabledColumn, index && !["Model", "Plan", "Endpoint", "Source", "Outcome", "Target", "Operation", "Error", "Reset Date", "Proxy Instances", "Status", "Active Account"].includes(header) ? "number" : "", header === "Outcome" ? ' title="HTTP/body completion. Completed does not certify model success."' : "")).join("");
   return `<div class="table-scroll"${sortID ? ` data-table="${sortID}"` : ""} tabindex="0" role="region" aria-label="${escapeHTML(`${label} table`)}"><table><caption class="sr-only">${escapeHTML(label)}</caption><thead><tr>${cells}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
 }
 
-function sortableTable(id, label, headers, items, getters, renderRow, costs) {
-  const currencies = new Set(items.flatMap((item) => (costs(item) ?? []).map((cost) => cost.currency)));
-  const disabledCost = currencies.size !== 1;
-  if (disabledCost && sorts[id].column === headers.length - 1) sorts[id] = { column: 0, direction: 1 };
+function sortableTable(id, label, headers, items, getters, renderRow, costColumn) {
+  const currencies = costColumn && new Set(items.flatMap((item) => (costColumn.costs(item) ?? []).map((cost) => cost.currency)));
+  const disabledColumn = currencies && currencies.size !== 1 ? costColumn.index : -1;
+  if (sorts[id].column === disabledColumn) sorts[id] = { column: 0, direction: 1 };
   const view = () => {
     const sort = sorts[id];
     const column = sort.column;
@@ -92,20 +92,28 @@ function sortableTable(id, label, headers, items, getters, renderRow, costs) {
       if (missing(av) || missing(bv)) return Number(missing(av)) - Number(missing(bv)) || compare(getters[0](a), getters[0](b));
       return compare(av, bv) * sort.direction || compare(getters[0](a), getters[0](b));
     });
-    return table(label, headers, sorted.map(renderRow), id, disabledCost);
+    return table(label, headers, sorted.map(renderRow), id, disabledColumn);
   };
   tableViews.set(id, view);
   return view();
 }
 
 function redrawTable(id) {
-  const container = document.querySelector(`[data-table="${id}"]`), scrollLeft = container.scrollLeft;
+  const container = document.querySelector(`[data-table="${id}"]`);
+  if (!container) return;
+  const scrollLeft = container.scrollLeft;
   const focused = document.activeElement, restoreFocus = container.contains(focused);
   const column = restoreFocus ? focused.closest("button[data-sort]")?.dataset.column : undefined;
+  const href = restoreFocus ? focused.closest("a[data-scope-kind]")?.href : undefined;
   container.outerHTML = tableViews.get(id)();
   const replacement = document.querySelector(`[data-table="${id}"]`);
   replacement.scrollLeft = scrollLeft;
-  if (restoreFocus) (column == null ? replacement : replacement.querySelector(`[data-column="${column}"]`)).focus({ preventScroll: true });
+  if (restoreFocus) {
+    let target = replacement;
+    if (column != null) target = replacement.querySelector(`[data-column="${column}"]`) ?? target;
+    else if (href) target = [...replacement.querySelectorAll("a[data-scope-kind]")].find((link) => link.href === href) ?? target;
+    target.focus({ preventScroll: true });
+  }
 }
 
 function costValue(costs) {
@@ -137,8 +145,8 @@ function usedPercentValue(quota) {
   return numeric(quota.percent_remaining) ? 100 - Math.min(100, Math.max(0, quota.percent_remaining)) : null;
 }
 
-function metric(label, value) {
-  return `<article class="metric"><div class="metric-label">${escapeHTML(label)}</div><div class="metric-value">${value}</div></article>`;
+function metric(label, value, note = "") {
+  return `<article class="metric"><div class="metric-label">${escapeHTML(label)}</div><div class="metric-value">${value}</div>${note ? `<p class="metric-note muted">${note}</p>` : ""}</article>`;
 }
 
 function quotaUsed(quota) {
@@ -186,16 +194,20 @@ function renderQuotas(account) {
 }
 
 function renderMetrics(totals) {
-  $("metrics").classList.toggle("single", Boolean(state.account));
-  const values = [metric("Total tokens", tokens(totals?.total_tokens)), metric("Requests", number(totals?.request_count)), metric("Cost", money(totals?.costs))];
-  if (state.account) values.push(metric("Input tokens", tokens(totals?.input_tokens)), metric("Output tokens", tokens(totals?.output_tokens)), metric("Cache read", tokens(totals?.cache_read_input_tokens)), metric("Cache creation", tokens(totals?.cache_creation_input_tokens)));
-  values.push(metric("Cache hit rate", cacheHitRateText(totals)));
+  const scoped = Boolean(state.account || state.instance);
+  $("metrics").classList.toggle("single", scoped);
+  const split = [["Input tokens", "In", totals?.input_tokens], ["Output tokens", "Out", totals?.output_tokens],
+    ["Cache read", "Cache R", totals?.cache_read_input_tokens], ["Cache creation", "Cache W", totals?.cache_creation_input_tokens]];
+  const detail = !scoped && totals ? split.map(([, label, value]) => `${label} ${tokens(value)}`).join(" · ") : "";
+  const values = [metric("Total tokens", tokens(totals?.total_tokens), detail), metric("Proxy requests", number(totals?.request_count)),
+    metric("Est. API cost", money(totals?.costs), "Estimated from proxy pricing config."), metric("Cache hit rate", cacheHitRateText(totals))];
+  if (scoped) values.push(...split.map(([label, , value]) => metric(label, tokens(value))));
   $("metrics").innerHTML = values.join("");
 }
 
 function trendTooltip(day) {
   if (day.recorded === false) return `<strong>${escapeHTML(day.date)}</strong><span class="chart-tooltip-empty">No recorded usage</span>`;
-  return `<strong>${escapeHTML(day.date)}</strong><dl><div><dt>Total tokens</dt><dd>${tokens(day.totals?.total_tokens)}</dd></div><div><dt>Requests</dt><dd>${number(day.totals?.request_count)}</dd></div><div><dt>Cost</dt><dd>${money(day.totals?.costs)}</dd></div></dl>`;
+  return `<strong>${escapeHTML(day.date)}</strong><dl><div><dt>Total tokens</dt><dd>${tokens(day.totals?.total_tokens)}</dd></div><div><dt>Proxy Requests</dt><dd>${number(day.totals?.request_count)}</dd></div><div><dt>Est. API Cost</dt><dd>${money(day.totals?.costs)}</dd></div></dl>`;
 }
 
 function trendIndexAt(position, start, end, count) {
@@ -304,18 +316,18 @@ function renderTrend(days) {
   const padded = days.some((day) => day.recorded === false);
   const dots = days.length <= 31 ? values.map((value, i) => `<circle class="chart-point" cx="${x(i)}" cy="${y(value)}" r="3"/>`).join("") : "";
   $("trend").innerHTML = `<div class="chart"><div class="chart-plot" tabindex="0" role="group" aria-label="Daily total tokens. Use Left and Right Arrow keys to inspect dates."><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Daily total tokens. Daily breakdown is available in the daily values table.">${ticks}<polygon class="area" points="${x(0)},${y(0)} ${points} ${x(days.length - 1)},${y(0)}"/><polyline class="line" points="${points}"/>${dots}<line class="chart-guide" y1="${top}" y2="${height - bottom}" hidden/><circle class="chart-active" r="5" hidden/>${labels}<rect class="chart-hit-area" x="${left}" y="${top}" width="${width - left - right}" height="${height - top - bottom}"/></svg><div id="trend-tooltip" class="chart-tooltip" role="status" aria-atomic="true" hidden></div></div>${padded ? '<p class="chart-note">Dates without recorded usage are shown as zero.</p>' : ""}</div>
-    <details class="chart-details"${expanded ? " open" : ""}><summary>Daily values</summary>${sortableTable("days", "Daily values", ["Date", "Tokens", "Requests", "Cost"], days,
+    <details class="chart-details"${expanded ? " open" : ""}><summary>Daily values</summary>${sortableTable("days", "Daily values", ["Date", "Tokens", "Proxy Requests", "Est. API Cost"], days,
       [(d) => d.date, (d) => d.totals?.total_tokens, (d) => d.totals?.request_count, (d) => costValue(d.totals?.costs)],
-      (day) => `<tr><td>${escapeHTML(day.date)}${day.recorded === false ? ' <span class="not-recorded">Not recorded</span>' : ""}</td><td class="number">${tokens(day.totals?.total_tokens)}</td><td class="number">${number(day.totals?.request_count)}</td><td class="number">${money(day.totals?.costs)}</td></tr>`, (d) => d.totals?.costs)}</details>`;
+      (day) => `<tr><td>${escapeHTML(day.date)}${day.recorded === false ? ' <span class="not-recorded">Not recorded</span>' : ""}</td><td class="number">${tokens(day.totals?.total_tokens)}</td><td class="number">${number(day.totals?.request_count)}</td><td class="number">${money(day.totals?.costs)}</td></tr>`, { index: 3, costs: (d) => d.totals?.costs })}</details>`;
   setupTrendInteraction(days, { width, height, left, right, x, y, values });
 }
 
 function renderModels(models) {
   if (!Array.isArray(models)) { $("models").innerHTML = empty(); return; }
   if (!models.length) { $("models").innerHTML = empty("No model usage for this period."); return; }
-  $("models").innerHTML = sortableTable("models", "Model breakdown", ["Model", "Input", "Output", "Cache read", "Cache creation", "Cache hit rate", "Tokens", "Requests", "Cost"], models,
+  $("models").innerHTML = sortableTable("models", "Model breakdown", ["Model", "Input", "Output", "Cache read", "Cache creation", "Cache hit rate", "Tokens", "Proxy Requests", "Est. API Cost"], models,
     [(m) => m.model, ...["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].map((key) => (m) => m[key]), cacheHitRate, (m) => m.total_tokens, (m) => m.request_count, (m) => costValue(m.costs)],
-    (m) => `<tr><td class="text-cell">${escapeHTML(m.model)}</td>${[m.input_tokens, m.output_tokens, m.cache_read_input_tokens, m.cache_creation_input_tokens].map((v) => `<td class="number">${tokens(v)}</td>`).join("")}<td class="number">${cacheHitRateText(m)}</td><td class="number">${tokens(m.total_tokens)}</td><td class="number">${number(m.request_count)}</td><td class="number">${money(m.costs)}</td></tr>`, (m) => m.costs);
+    (m) => `<tr><td class="text-cell">${escapeHTML(m.model)}</td>${[m.input_tokens, m.output_tokens, m.cache_read_input_tokens, m.cache_creation_input_tokens].map((v) => `<td class="number">${tokens(v)}</td>`).join("")}<td class="number">${cacheHitRateText(m)}</td><td class="number">${tokens(m.total_tokens)}</td><td class="number">${number(m.request_count)}</td><td class="number">${money(m.costs)}</td></tr>`, { index: 8, costs: (m) => m.costs });
 }
 
 function updateSupportedModelsToggle() {
@@ -334,14 +346,14 @@ function renderSupportedModels(models) {
     count.textContent = "Unavailable";
     toolbar.hidden = true;
     match.textContent = "";
-    list.innerHTML = empty("Supported models unavailable.");
+    list.innerHTML = empty("Proxy models unavailable.");
     return;
   }
   count.textContent = `${number(models.length)} ${models.length === 1 ? "model" : "models"}`;
   if (models.length === 0) {
     toolbar.hidden = true;
     match.textContent = "";
-    list.innerHTML = empty("No supported models reported for this account.");
+    list.innerHTML = empty("No models reported by this proxy.");
     return;
   }
   toolbar.hidden = false;
@@ -410,19 +422,52 @@ async function copyModel(button) {
   }, 1500));
 }
 
+function scopeLink(kind, value, label, pill = false) {
+  const url = filterURL(kind === "account" ? value : "", kind === "instance" ? value : "", state.period);
+  return `<a class="${pill ? "instance-pill" : "scope-link"}" href="${escapeHTML(url)}" data-scope-kind="${kind}" data-scope-value="${escapeHTML(value)}">${escapeHTML(label)}</a>`;
+}
+
+function instancePills(names) {
+  return names?.length ? `<span class="instance-pills">${names.map((name) => scopeLink("instance", name, name, true)).join("")}</span>` : "—";
+}
+
+function updateAccountLabels(accounts) {
+  const counts = new Map();
+  for (const a of accounts) {
+    const name = a.display_name || a.login;
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  accountLabels = new Map(accounts.filter((a) => a.display_name).map((a) => [
+    a.login.toLowerCase(), counts.get(a.display_name) > 1 ? `${a.display_name} (${a.login})` : a.display_name,
+  ]));
+}
+
+function accountLabel(login) {
+  return state.showAccountNames && login ? accountLabels.get(login.toLowerCase()) ?? login : login;
+}
+
 function renderAccounts(accounts) {
-  hasAccountAliases = accounts.some((a) => a.display_name);
   if (!accounts.length) {
-    $("accounts").innerHTML = empty(state.dashboardErrors.length ? "No accounts available." : "No accounts found. Add endpoints to the endpoints file, or run Copilot API containers on a Docker network shared with the dashboard.");
+    $("accounts").innerHTML = empty(state.dashboardErrors.length ? "GitHub quotas unavailable." : "No GitHub accounts found. Configure endpoints or connect Copilot API containers to the dashboard network.");
     return;
   }
-  const names = accounts.map((a) => a.display_name || a.login), counts = new Map();
-  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
-  const labels = new Map(accounts.map((a, i) => [a.login, a.display_name && counts.get(names[i]) > 1 ? `${names[i]} (${a.login})` : names[i]]));
-  const accountName = (a) => state.showAccountNames ? labels.get(a.login) : a.login;
-  $("accounts").innerHTML = sortableTable("accounts", "Account usage", ["Account", "Plan", "Usage", "Used", "Remaining", "Total", "Tokens", "Requests", "Cost"], accounts,
-    [accountName, (a) => a.copilot_plan, (a) => usedPercentValue(a.quota_snapshots?.premium_interactions), (a) => usedValue(a.quota_snapshots?.premium_interactions), (a) => remainingValue(a.quota_snapshots?.premium_interactions), (a) => validMeteredQuota(a.quota_snapshots?.premium_interactions) ? a.quota_snapshots.premium_interactions.entitlement : null, (a) => a.totals?.total_tokens, (a) => a.totals?.request_count, (a) => costValue(a.totals?.costs)],
-    (a) => `<tr><td class="text-cell">${escapeHTML(accountName(a))}</td><td>${escapeHTML(a.copilot_plan)}</td><td class="number">${quotaUsage(a.quota_snapshots?.premium_interactions)}</td><td class="number">${quotaUsed(a.quota_snapshots?.premium_interactions)}</td><td class="number">${quotaRemaining(a.quota_snapshots?.premium_interactions)}</td><td class="number">${quotaTotal(a.quota_snapshots?.premium_interactions)}</td><td class="number">${tokens(a.totals?.total_tokens)}</td><td class="number">${number(a.totals?.request_count)}</td><td class="number">${money(a.totals?.costs)}</td></tr>`, (a) => a.totals?.costs);
+  const premium = (a) => a.quota_snapshots?.premium_interactions;
+  $("accounts").innerHTML = sortableTable("accounts", "GitHub Accounts", ["Account", "Plan", "Premium Usage", "Premium Used", "Premium Remaining", "Premium Total", "Reset Date", "Proxy Instances"], accounts,
+    [(a) => accountLabel(a.login), (a) => a.copilot_plan, (a) => usedPercentValue(premium(a)), (a) => usedValue(premium(a)), (a) => remainingValue(premium(a)), (a) => validMeteredQuota(premium(a)) ? premium(a).entitlement : null, (a) => a.quota_reset_date, (a) => a.instances?.join(" ")],
+    (a) => `<tr><td class="text-cell">${scopeLink("account", a.login, accountLabel(a.login))}</td><td>${escapeHTML(a.copilot_plan)}</td><td class="number">${quotaUsage(premium(a))}</td><td class="number">${quotaUsed(premium(a))}</td><td class="number">${quotaRemaining(premium(a))}</td><td class="number">${quotaTotal(premium(a))}</td><td>${escapeHTML(a.quota_reset_date)}</td><td>${instancePills(a.instances)}</td></tr>`);
+}
+
+function renderInstances(instances) {
+  if (!instances.length) {
+    $("instances").innerHTML = empty("No proxy instances discovered.");
+    return;
+  }
+  $("instances").innerHTML = sortableTable("instances", "Proxy Instances", ["Instance", "Status", "Active Account", "Tokens", "Proxy Requests", "Cache Hit Rate", "Est. API Cost"], instances,
+    [(p) => p.name, (p) => Number(p.reachable), (p) => accountLabel(p.active_login), (p) => p.totals?.total_tokens, (p) => p.totals?.request_count, (p) => cacheHitRate(p.totals), (p) => costValue(p.totals?.costs)],
+    (p) => {
+      const account = p.active_login ? scopeLink("account", p.active_login, accountLabel(p.active_login)) : "—";
+      return `<tr><td class="text-cell">${scopeLink("instance", p.name, p.name)}</td><td><span class="badge${p.reachable ? "" : " unavailable"}">${p.reachable ? "Available" : "Unavailable"}</span></td><td class="text-cell">${account}</td><td class="number">${tokens(p.totals?.total_tokens)}</td><td class="number">${number(p.totals?.request_count)}</td><td class="number">${cacheHitRateText(p.totals)}</td><td class="number">${money(p.totals?.costs)}</td></tr>`;
+    }, { index: 6, costs: (p) => p.totals?.costs });
 }
 
 function renderErrors() {
@@ -433,77 +478,136 @@ function renderErrors() {
   $("errors").innerHTML = unique.size ? table("Data source errors", ["Target", "Operation", "Error"], [...unique.values()].map((e) => `<tr><td>${escapeHTML(e.target)}</td><td>${escapeHTML(e.operation)}</td><td>${escapeHTML(e.message)}</td></tr>`)) : "";
 }
 
-function updateAccounts(accounts) {
-  const selected = accounts.find((a) => a.login.toLowerCase() === state.account.toLowerCase());
-  if (selected) state.account = selected.login;
-  const options = [new Option("All accounts", ""), ...accounts.map((a) => new Option(a.login, a.login))];
-  if (state.account && !selected) options.push(new Option(state.account, state.account));
-  $("account").replaceChildren(...options);
-  $("account").value = state.account;
+function updateScopeOptions(accounts, instances) {
+  const options = [new Option("All", "")];
+  for (const [kind, label, names] of [
+    ["account", "GitHub Accounts", accounts.map((a) => a.login)],
+    ["instance", "Proxy Instances", instances.map((p) => p.name)],
+  ]) {
+    const group = document.createElement("optgroup");
+    group.label = label;
+    for (const name of names) group.append(new Option(name, `${kind}:${name}`));
+    options.push(group);
+  }
+  $("scope").replaceChildren(...options);
+  selectScopeOption();
 }
 
-function updatedText(updatedAt) {
-  const date = new Date(numeric(updatedAt) ? updatedAt : NaN);
-  if (Number.isNaN(date.getTime())) return "";
-  const sameDay = date.toDateString() === new Date().toDateString();
-  return `Updated ${sameDay ? date.toLocaleTimeString("en-US") : date.toLocaleString("en-US")}`;
+function clockText(timestamp) {
+  if (!numeric(timestamp)) return "";
+  return new Date(timestamp).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+}
+
+function intervalText(ms) {
+  for (const [unit, size] of [["h", 3_600_000], ["m", 60_000], ["s", 1000]]) {
+    if (ms >= size && ms % size === 0) return `${ms / size}${unit}`;
+  }
+  return `${ms}ms`;
+}
+
+function renderMeta(meta) {
+  const time = clockText(meta?.snapshot_at_ms);
+  $("snapshot-status").textContent = meta ? [
+    time ? `Snapshot ${time}` : "Snapshot unavailable",
+    numeric(meta.sync_interval_ms) ? `Auto-sync ${intervalText(meta.sync_interval_ms)}` : "Auto-sync off",
+  ].join(" · ") : "";
+  $("telemetry-source").hidden = !meta;
+  $("telemetry-source").textContent = meta?.telemetry_source === "dashboard_sqlite" ? "Dashboard SQLite Archive" : "Proxy Local DB";
+  $("telemetry-timezone").hidden = !meta?.timezone;
+  $("telemetry-timezone").textContent = meta?.timezone ? `TZ ${meta.timezone}` : "";
 }
 
 function renderDashboard(data) {
-  const accounts = data?.accounts ?? [];
-  updateAccounts(accounts);
-  const normalizedAccount = state.account.toLowerCase();
-  if (normalizedAccount !== lastSupportedModelsAccount) {
-    lastSupportedModelsAccount = normalizedAccount;
+  const accounts = data?.github_accounts ?? [], instances = data?.proxy_instances ?? [];
+  const scope = data?.scope;
+  if (scope?.account) state.account = scope.account;
+  updateScopeOptions(accounts, instances);
+  updateAccountLabels(accounts);
+
+  const scoped = Boolean(state.account || state.instance);
+  const selected = instances.find((p) => p.name === state.instance);
+  const login = state.account || selected?.active_login;
+  const account = login && accounts.find((a) => a.login.toLowerCase() === login.toLowerCase());
+  $("identity").hidden = !scoped;
+  $("quotas").hidden = !account;
+  $("accounts-section").hidden = scoped;
+  $("identity").innerHTML = account
+    ? `<h3 id="identity-account" data-login="${escapeHTML(account.login)}">${escapeHTML(accountLabel(account.login))}</h3><span class="muted">Plan ${escapeHTML(account.copilot_plan)} · Quota resets ${escapeHTML(account.quota_reset_date)}</span>${instancePills(account.instances)}`
+    : scoped ? empty("GitHub quotas unavailable for this selection.") : "";
+  if (account) renderQuotas(account);
+  else $("quotas").innerHTML = "";
+  if (!scoped) renderAccounts(accounts);
+
+  const bound = new Set(account?.instances ?? []);
+  $("instances-section").hidden = scoped && !(state.account && bound.size > 1);
+  if (!$("instances-section").hidden) renderInstances(scoped ? instances.filter((p) => bound.has(p.name)) : instances);
+  renderMeta(data?.meta);
+  renderMetrics(data?.telemetry?.totals);
+  renderTrend(data?.telemetry?.days);
+  renderModels(data?.telemetry?.by_model);
+
+  state.liveInstance = scope?.live_instance ?? null;
+  const live = state.liveInstance !== null;
+  const choose = !live && Boolean(state.account) && bound.size > 1;
+  liveTotals = live ? instances.find((p) => p.name === state.liveInstance)?.totals ?? null : null;
+  $("live-section").hidden = !live && !choose;
+  $("live-instance").hidden = !live;
+  $("live-instance").textContent = state.liveInstance ?? "";
+  $("live-selector").hidden = !choose;
+  $("live-selector").innerHTML = choose ? `<p>Select an instance to view its models and request events.</p>${instancePills(account.instances)}` : "";
+  $("supported-models-section").hidden = !live;
+  $("events-section").hidden = !live;
+  $("events-period").textContent = `Period: ${periods[state.period]}`;
+  if (state.liveInstance !== lastModelInstance) {
+    lastModelInstance = state.liveInstance;
     state.supportedModelsOpen = true;
     state.supportedModelsQuery = "";
     $("supported-models-filter").value = "";
   }
-  const account = accounts.find((a) => a.login === state.account);
-  $("identity").hidden = !state.account;
-  $("quotas").hidden = !state.account;
-  $("accounts-section").hidden = Boolean(state.account);
-  $("identity").innerHTML = state.account ? `<h2>${escapeHTML(state.account)}</h2><span class="muted">${escapeHTML(account?.copilot_plan)} · Quota resets ${escapeHTML(account?.quota_reset_date)}</span>` : "";
-  $("updated").textContent = updatedText(data?.updated_at_ms);
-  if (state.account) renderQuotas(account);
-  renderMetrics(data?.totals);
-  renderTrend(data?.days);
-  renderModels(data?.by_model);
-  $("supported-models-section").hidden = !state.account;
-  if (state.account) renderSupportedModels(data?.supported_models);
+  if (live) renderSupportedModels(data?.proxy_models);
   else currentSupportedModels = null;
-  renderAccounts(accounts);
-  return Boolean(account);
 }
 
 function resetEvents(message) {
   shownEvents = "";
   $("events").innerHTML = empty(message);
-  $("events").setAttribute("aria-busy", "false");
   $("events-count").textContent = "";
+  $("events-fetched").textContent = "";
+  $("events-mismatch").textContent = "";
+  $("events-mismatch").hidden = true;
   $("page-label").textContent = "";
   $("previous").disabled = true;
   $("next").disabled = true;
 }
 
-function renderEvents(data) {
-  if (!data) { resetEvents(); return; }
-  shownEvents = JSON.stringify([state.account, state.period]);
+function renderEvents(data, meta) {
+  if (!data) { resetEvents("Request events unavailable."); return; }
+  shownEvents = JSON.stringify([state.liveInstance, state.period]);
   state.page = data.page;
   state.totalPages = data.total_pages;
   $("events-count").textContent = `${number(data.total)} requests${timeZone ? ` · Times in ${timeZone}` : ""}`;
-  $("page-label").textContent = `Page ${number(data.page)} of ${number(data.total_pages)}`;
+  const fetched = clockText(meta?.fetched_at_ms);
+  $("events-fetched").textContent = fetched ? `Fetched ${fetched}` : "";
+  const expected = liveTotals?.request_count;
+  const mismatch = numeric(expected) && data.total !== expected;
+  $("events-mismatch").hidden = !mismatch;
+  $("events-mismatch").textContent = mismatch
+    ? `Live logs contain ${number(data.total)} requests. Telemetry shows ${number(expected)}. ${data.total > expected
+      ? "The snapshot may lag behind live logs. Click Refresh to update telemetry."
+      : "The proxy may have pruned earlier events from its live logs."}`
+    : "";
+  $("page-label").textContent = `Page ${number(data.page)} of ${number(Math.max(1, data.total_pages))}`;
   $("previous").disabled = data.page <= 1;
   $("next").disabled = data.page >= data.total_pages;
-  $("events").innerHTML = data.items.length ? table("Request events", ["Time", "Model", "Endpoint", "Input", "Output", "Cache read", "Cache creation", "Duration", "Tokens", "Cost", "Outcome"], data.items.map((e) => {
+  $("events").innerHTML = data.items.length ? table("Request Events", ["Time", "Model", "Source", "Endpoint", "Input", "Output", "Cache read", "Cache creation", "Duration", "Tokens", "Est. API Cost", "Outcome"], data.items.map((e) => {
     const date = new Date(e.created_at_ms);
     const time = Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("en-US");
-    return `<tr><td title="${escapeHTML(e.created_at_utc)}">${escapeHTML(time)}</td><td class="text-cell">${escapeHTML(e.model)}</td><td>${escapeHTML(e.endpoint)}</td>${[e.input_tokens, e.output_tokens, e.cache_read_input_tokens, e.cache_creation_input_tokens].map((v) => `<td class="number">${tokens(v)}</td>`).join("")}<td class="number">${duration(e.duration_ms)}</td><td class="number">${tokens(e.total_tokens)}</td><td class="number">${money(e.cost ? [e.cost] : null)}</td><td>${requestOutcome(e.request_outcome)}</td></tr>`;
+    return `<tr><td title="${escapeHTML(e.created_at_utc)}">${escapeHTML(time)}</td><td class="text-cell">${escapeHTML(e.model)}</td><td>${escapeHTML(e.provider_name || e.source || "—")}</td><td>${escapeHTML(e.endpoint)}</td>${[e.input_tokens, e.output_tokens, e.cache_read_input_tokens, e.cache_creation_input_tokens].map((v) => `<td class="number">${tokens(v)}</td>`).join("")}<td class="number">${duration(e.duration_ms)}</td><td class="number">${tokens(e.total_tokens)}</td><td class="number">${money(e.cost ? [e.cost] : null)}</td><td>${requestOutcome(e.request_outcome)}</td></tr>`;
   })) : empty("No request events for this period.");
 }
 
 async function request(path, query, signal, method = "GET") {
-  const target = state.account || "Dashboard";
+  const target = (path.endsWith("/events") ? state.liveInstance : state.instance || state.account) || "Dashboard";
   const operation = path.split("/").pop();
   try {
     const url = new URL(path, appBaseURL);
@@ -524,23 +628,29 @@ async function request(path, query, signal, method = "GET") {
 }
 
 async function loadEvents() {
+  if (state.liveInstance === null) return;
   eventsController?.abort();
   const controller = new AbortController();
   eventsController = controller;
   const id = refreshID;
-  $("events").setAttribute("aria-busy", "true");
+  setEventsLoading(true);
   try {
-    const result = await request("api/v1/events", new URLSearchParams({ account: state.account, period: state.period, page: state.page, page_size: 20 }), controller.signal);
+    const result = await request("api/v1/events", new URLSearchParams({ instance: state.liveInstance, period: state.period, page: state.page, page_size: 20 }), controller.signal);
     if (id !== refreshID || controller.signal.aborted) return;
     state.eventErrors = result.errors;
-    renderEvents(result.data);
+    renderEvents(result.data, result.meta);
     renderErrors();
     $("announcement").textContent = result.data ? `Events page ${result.data.page} loaded.` : "Events request failed.";
   } catch (error) {
     if (!controller.signal.aborted) throw error;
   } finally {
-    if (id === refreshID && !controller.signal.aborted) $("events").setAttribute("aria-busy", "false");
+    if (id === refreshID && !controller.signal.aborted) setEventsLoading(false);
   }
+}
+
+function setEventsLoading(loading) {
+  $("events").setAttribute("aria-busy", String(loading));
+  $("reload-events").setAttribute("aria-disabled", String(loading));
 }
 
 function setSyncing(syncing) {
@@ -556,18 +666,18 @@ async function refresh(sync = false) {
   const id = ++refreshID;
   state.page = 1;
   $("content").setAttribute("aria-busy", "true");
-  $("events").setAttribute("aria-busy", "true");
+  setEventsLoading(true);
   $("previous").disabled = true;
   $("next").disabled = true;
   setSyncing(sync);
   $("announcement").textContent = sync ? "Syncing usage…" : "Loading usage…";
   const query = new URLSearchParams({ period: state.period });
   if (state.account) query.set("account", state.account);
+  if (state.instance) query.set("instance", state.instance);
   try {
     let syncErrors = [];
     if (sync) {
-      const syncQuery = new URLSearchParams();
-      if (state.account) syncQuery.set("account", state.account);
+      const syncQuery = scopeQuery(state.account, state.instance);
       const syncResult = await request("api/v1/sync", syncQuery, controller.signal, "POST");
       if (id !== refreshID || controller.signal.aborted) return;
       syncErrors = syncResult.errors;
@@ -577,7 +687,7 @@ async function refresh(sync = false) {
     state.dashboardErrors = [...syncErrors, ...result.errors];
     state.eventErrors = [];
     tableViews.clear();
-    const found = renderDashboard(result.data);
+    renderDashboard(result.data);
     const urlAccount = new URLSearchParams(location.search).get("account");
     if (urlAccount && urlAccount !== state.account && urlAccount.toLowerCase() === state.account.toLowerCase()) {
       const url = new URL(location.href);
@@ -586,9 +696,13 @@ async function refresh(sync = false) {
     }
     renderErrors();
     $("announcement").textContent = state.dashboardErrors.length ? "Usage loaded with data source errors listed below." : "Usage loaded.";
-    if (state.account && shownEvents !== JSON.stringify([state.account, state.period])) resetEvents("Loading events…");
-    $("events-section").hidden = !state.account;
-    if (state.account && found) void loadEvents(); else resetEvents();
+    if (state.liveInstance !== null) {
+      if (shownEvents !== JSON.stringify([state.liveInstance, state.period])) resetEvents("Loading events…");
+      void loadEvents();
+    } else {
+      resetEvents();
+      setEventsLoading(false);
+    }
   } catch (error) {
     if (!controller.signal.aborted) throw error;
   } finally {
@@ -599,48 +713,61 @@ async function refresh(sync = false) {
   }
 }
 
-function filterQuery(account, period) {
+function scopeQuery(account, instance) {
   const query = new URLSearchParams();
   if (account) query.set("account", account);
-  if (period !== defaultPeriod) query.set("period", period);
+  if (instance) query.set("instance", instance);
   return query;
 }
 
-function filterURL() {
+function filterURL(account, instance, period) {
   const url = new URL(location.href);
-  url.search = filterQuery(state.account, state.period).toString();
+  const query = scopeQuery(account, instance);
+  if (period !== defaultPeriod) query.set("period", period);
+  url.search = query.toString();
   url.hash = "";
   return url.href;
 }
 
-function selectAccountOption(login) {
-  const select = $("account");
-  if (login && ![...select.options].some((option) => option.value === login)) select.add(new Option(login, login));
-  select.value = login;
+function selectScopeOption() {
+  const select = $("scope");
+  const value = state.account ? `account:${state.account}` : state.instance ? `instance:${state.instance}` : "";
+  if (value && ![...select.options].some((option) => option.value === value)) select.add(new Option(state.account || state.instance, value));
+  select.value = value;
 }
 
 function locationFilters() {
   const query = new URLSearchParams(location.search);
   const period = query.get("period") ?? defaultPeriod;
-  return { account: query.get("account") ?? "", period: periods.includes(period) ? period : defaultPeriod, validPeriod: periods.includes(period) };
+  const conflict = query.has("account") && query.has("instance");
+  const validPeriod = Object.hasOwn(periods, period);
+  return {
+    account: conflict ? "" : query.get("account") ?? "",
+    instance: conflict ? "" : query.get("instance") ?? "",
+    period: validPeriod ? period : defaultPeriod,
+    normalize: conflict || !validPeriod,
+  };
+}
+
+function applyFilters({ account, instance, period }) {
+  state.account = account;
+  state.instance = instance;
+  state.period = period;
+  selectScopeOption();
+  $("period").value = period;
+}
+
+function selectFilters(account, instance, period) {
+  if (account.toLowerCase() === state.account.toLowerCase() && instance === state.instance && period === state.period) return;
+  applyFilters({ account, instance, period });
+  history.pushState(null, "", filterURL(account, instance, period));
+  void refresh();
 }
 
 function readLocation() {
   const filters = locationFilters();
-  state.account = filters.account;
-  state.period = filters.period;
-  selectAccountOption(state.account);
-  $("period").value = state.period;
-  return filters.validPeriod;
-}
-
-function selectFilters(account, period) {
-  state.account = account;
-  state.period = period;
-  selectAccountOption(account);
-  $("period").value = period;
-  history.pushState(null, "", filterURL());
-  void refresh();
+  if (filters.normalize) history.replaceState(null, "", filterURL(filters.account, filters.instance, filters.period));
+  return filters;
 }
 
 function currentTheme() {
@@ -672,8 +799,11 @@ $("controls").addEventListener("submit", (event) => {
   event.preventDefault();
   if ($("refresh").getAttribute("aria-disabled") !== "true") void refresh(true);
 });
-$("account").addEventListener("change", () => selectFilters($("account").value, state.period));
-$("period").addEventListener("change", () => selectFilters(state.account, $("period").value));
+$("scope").addEventListener("change", () => {
+  const value = $("scope").value;
+  selectFilters(value.startsWith("account:") ? value.slice(8) : "", value.startsWith("instance:") ? value.slice(9) : "", state.period);
+});
+$("period").addEventListener("change", () => selectFilters(state.account, state.instance, $("period").value));
 $("supported-models-toggle").addEventListener("click", () => {
   state.supportedModelsOpen = !state.supportedModelsOpen;
   updateSupportedModelsToggle();
@@ -685,23 +815,41 @@ $("supported-models-filter").addEventListener("input", () => {
 labelTheme(currentTheme());
 $("theme").addEventListener("click", () => setTheme(nextTheme(currentTheme())));
 window.addEventListener("popstate", () => {
-  const { account, period } = locationFilters();
-  if (account.toLowerCase() === state.account.toLowerCase() && period === state.period) return;
-  readLocation();
+  const filters = readLocation();
+  if (filters.account.toLowerCase() === state.account.toLowerCase() && filters.instance === state.instance && filters.period === state.period) return;
+  applyFilters(filters);
   void refresh();
+});
+$("reload-events").addEventListener("click", () => {
+  if ($("reload-events").getAttribute("aria-disabled") !== "true") {
+    state.page = 1;
+    void loadEvents();
+  }
 });
 $("previous").addEventListener("click", () => { if (state.page > 1) { state.page--; void loadEvents(); } });
 $("next").addEventListener("click", () => { if (state.page < state.totalPages) { state.page++; void loadEvents(); } });
 document.addEventListener("keydown", (event) => {
   if (!["d", "D"].includes(event.key) || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.repeat || event.isComposing) return;
   if (event.target?.isContentEditable || event.target?.closest?.("input, textarea, select")) return;
-  if ($("accounts-section").hidden || !hasAccountAliases || !tableViews.has("accounts")) return;
+  if (!accountLabels.size) return;
   event.preventDefault();
   state.showAccountNames = !state.showAccountNames;
-  redrawTable("accounts");
+  for (const id of ["accounts", "instances"]) {
+    if (!$(`${id}-section`).hidden && tableViews.has(id)) redrawTable(id);
+  }
+  const identity = document.getElementById("identity-account");
+  if (identity?.dataset?.login) identity.textContent = accountLabel(identity.dataset.login);
   $("announcement").textContent = state.showAccountNames ? "Account display names shown." : "Account logins shown.";
 });
 $("content").addEventListener("click", (event) => {
+  const link = event.target.closest("a[data-scope-kind]");
+  if (link && !event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    const { scopeKind, scopeValue } = link.dataset;
+    selectFilters(scopeKind === "account" ? scopeValue : "", scopeKind === "instance" ? scopeValue : "", state.period);
+    $("scope").focus({ preventScroll: true });
+    return;
+  }
   const copy = event.target.closest("button[data-copy-model]");
   if (copy) {
     void copyModel(copy);
@@ -719,5 +867,5 @@ new ResizeObserver(([entry]) => {
   const width = Math.round(entry.contentRect.width);
   if (width !== chartWidth) { chartWidth = width; if (chartDays) renderTrend(chartDays); }
 }).observe($("trend"));
-if (!readLocation()) history.replaceState(null, "", filterURL());
+applyFilters(readLocation());
 void refresh();

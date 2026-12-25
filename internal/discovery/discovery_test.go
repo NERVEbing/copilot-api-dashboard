@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -167,5 +168,20 @@ func TestDiscoveryMatchesRetaggedDanglingImageByConfigImage(t *testing.T) {
 		if id == "tagged-other" || id == "stopped-dangling" {
 			t.Fatalf("inspected non-candidate container: %s", id)
 		}
+	}
+}
+
+func TestYAMLValidatesEndpointNames(t *testing.T) {
+	for _, name := range []string{"", " proxy", "proxy ", "proxy\tname", "proxy\rname", "proxy\nname", strings.Repeat("x", 257)} {
+		body := fmt.Sprintf("endpoints:\n - name: %q\n   url: http://example\n", name)
+		if _, err := LoadYAML(yamlFile(t, body), nil); err == nil || !strings.Contains(err.Error(), "invalid name") {
+			t.Errorf("invalid name %q: %v", name, err)
+		}
+	}
+	name := strings.Repeat("a", 256)
+	body := fmt.Sprintf("endpoints:\n - name: %q\n   url: http://a\n - name: Proxy\n   url: http://b\n - name: proxy\n   url: http://c\n", name)
+	items, err := LoadYAML(yamlFile(t, body), nil)
+	if err != nil || len(Deduplicate(items)) != 3 || items[0].Name != name {
+		t.Fatalf("valid names: items=%+v err=%v", items, err)
 	}
 }

@@ -120,6 +120,10 @@ func Deduplicate(items []Endpoint) []Endpoint {
 	return out
 }
 
+func ValidName(name string) bool {
+	return name != "" && strings.TrimSpace(name) == name && !strings.ContainsAny(name, "\r\n\t") && len(name) <= 256
+}
+
 func LoadYAML(path string, lookup func(string) (string, bool)) ([]Endpoint, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -156,8 +160,11 @@ func LoadYAML(path string, lookup func(string) (string, bool)) ([]Endpoint, erro
 	items := make([]Endpoint, 0, len(doc.Endpoints))
 	for i, entry := range doc.Endpoints {
 		base, err := NormalizeURL(entry.URL)
-		if strings.TrimSpace(entry.Name) == "" || err != nil {
-			return nil, fmt.Errorf("invalid endpoint entry %d: name and valid URL required", i+1)
+		if !ValidName(entry.Name) {
+			return nil, fmt.Errorf("invalid endpoint entry %d: invalid name", i+1)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid endpoint entry %d: invalid URL", i+1)
 		}
 		key := ""
 		if entry.Key != nil && entry.KeyEnv != nil {

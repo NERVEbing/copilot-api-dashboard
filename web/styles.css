@@ -28,7 +28,8 @@ body { margin: 0; background: var(--bg); min-height: 100vh; }
 h1 { color: var(--heading); font-size: clamp(24px, 3vw, 30px); line-height: 1.2; margin: 0; }
 h2 { font-size: 16px; margin: 0 0 10px; font-weight: 700; }
 h3 { font-size: 14px; margin: 0; }
-.controls { display: grid; grid-template-columns: minmax(200px, 1fr) minmax(180px, 320px) 132px; align-items: end; gap: 12px; padding: 14px; margin-bottom: 18px; }
+.controls { display: grid; grid-template-columns: minmax(160px, 360px) auto minmax(180px, 1fr); align-items: end; gap: 12px; padding: 14px; margin-bottom: 18px; }
+#snapshot-status { justify-self: end; align-self: center; }
 label { display: block; font-size: 12px; font-weight: 650; margin-bottom: 6px; }
 select, button, input[type="search"] { font: inherit; border: 1px solid var(--control-border); border-radius: var(--radius); background: var(--surface); color: var(--text); min-height: 42px; padding: 8px 12px; }
 select { width: 100%; text-overflow: ellipsis; }
@@ -62,7 +63,22 @@ section { margin-bottom: 18px; min-width: 0; }
 .model-card code { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
 .muted { color: var(--muted); font-size: 12px; }
 .section-header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 10px; }
-.section-header h2 { margin: 0; }
+.section-header h2 { margin: 0; font-size: 18px; }
+.domain { margin-bottom: 28px; }
+.domain + .domain { padding-top: 20px; border-top: 1px solid var(--border); }
+.domain .panel:last-child { margin-bottom: 0; }
+.domain-note, .metric-note { margin: 6px 0 0; }
+.badges, .instance-pills, .events-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.badge, .instance-pill { display: inline-block; border: 1px solid var(--border); border-radius: 999px; padding: 3px 9px; background: var(--surface-alt); color: var(--muted); font-size: 12px; }
+.badge.unavailable { color: var(--red); background: var(--red-soft); border-color: transparent; }
+.scope-link, .instance-pill { color: var(--green); font-weight: 650; }
+.scope-link { text-underline-offset: 3px; }
+.instance-pill { text-decoration: none; overflow-wrap: anywhere; }
+.instance-pill:hover { border-color: var(--green); text-decoration: underline; }
+.live-selector { padding: 14px 16px; }
+.live-selector p { margin: 0 0 8px; }
+.events-notice { margin: 0; padding: 10px 16px; color: var(--amber); background: var(--amber-soft); }
+#metrics { margin-bottom: 18px; }
 .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); overflow: hidden; }
 .metrics > .empty { grid-column: 1 / -1; background: var(--surface); }
 .metrics.single { grid-template-columns: repeat(8, minmax(0, 1fr)); }
@@ -72,8 +88,9 @@ section { margin-bottom: 18px; min-width: 0; }
 .metric-value { font-size: 20px; font-weight: 700; line-height: 1.25; margin-top: 6px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .money { display: block; white-space: nowrap; }
 .metric-value .money { white-space: normal; }
-#identity { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
-#identity h2 { margin: 0; font-size: 20px; overflow-wrap: anywhere; }
+.identity { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 12px; }
+.identity h3 { font-size: 18px; overflow-wrap: anywhere; }
+.identity .empty { padding: 8px 0; }
 .quota-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .quota { padding: 16px; }
 .quota-top, .quota-values { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -151,7 +168,7 @@ th[aria-sort="ascending"], th[aria-sort="descending"] { color: var(--green); }
 @media (max-width: 720px) {
   .shell { padding: 20px 12px; }
   .controls { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .controls > div:first-child { grid-column: 1 / -1; }
+  #snapshot-status { grid-column: 1 / -1; justify-self: start; }
   .metrics, .quota-grid { grid-template-columns: 1fr; }
   .metrics:not(.single) .metric { border-right: 0; }
   .metrics:not(.single) .metric + .metric { border-top: 1px solid var(--border); }

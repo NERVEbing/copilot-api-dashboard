@@ -12,14 +12,16 @@ function app(baseURI = "http://localhost/", fetchImpl = () => new Promise(() => 
     const listeners = new Map(), attributes = new Map();
     let innerHTML = "", innerHTMLWrites = 0;
     return Object.assign({
-      hidden: true, style: {}, isConnected: true, offsetWidth: 190, offsetHeight: 100,
+      hidden: true, style: {}, isConnected: true, offsetWidth: 190, offsetHeight: 100, children: [],
+      append(child) { this.children.push(child); },
       addEventListener(type, listener) { listeners.set(type, listener); },
       dispatch(type, event = {}) {
-        const dispatched = { preventDefault() { this.defaultPrevented = true; }, pointerType: "mouse", clientX: 0, ...event };
+        const dispatched = { preventDefault() { this.defaultPrevented = true; }, pointerType: "mouse", clientX: 0, button: 0, ...event };
         listeners.get(type)?.(dispatched);
         return dispatched;
       },
       closest(selector) {
+        if (selector === "a[data-scope-kind]" && this.dataset?.scopeKind) return this;
         if (selector === "button[data-sort]" && this.dataset?.sort) return this;
         if (selector === "button[data-copy-model]" && this.dataset?.copyModel !== undefined) return this;
         return null;
@@ -45,26 +47,30 @@ function app(baseURI = "http://localhost/", fetchImpl = () => new Promise(() => 
     if (!elements.has(id)) elements.set(id, node({
       innerHTML: "", textContent: "", hidden: false, clientWidth: 800, options: [],
       classList: { toggle() {} }, querySelector(selector) { return id === "trend" && selector === ".chart-plot" && this.innerHTML.includes('class="chart-plot"') ? plot : null; },
-      replaceChildren(...options) { this.options = options; },
+      replaceChildren(...children) { this.children = children; this.options = children.flatMap((child) => child.tagName === "optgroup" ? child.children : [child]); },
       add(option) { this.options = [...this.options, option]; },
     }));
     return elements.get(id);
   };
-  const accountSortButtons = Array.from({ length: 9 }, (_, column) => node({ dataset: { sort: "accounts", column: String(column) } }));
-  const accountTable = node({
-    scrollLeft: 0,
-    contains(target) { return target === this || accountSortButtons.includes(target); },
-    querySelector(selector) { return accountSortButtons[Number(selector.match(/data-column="(\d+)"/)?.[1])]; },
-  });
-  Object.defineProperty(accountTable, "outerHTML", { set(value) {
-    element("accounts").innerHTML = value;
-    if (accountTable.contains(document.activeElement)) document.activeElement = null;
-    accountTable.scrollLeft = 0;
-  } });
+  const tables = new Map(["accounts", "instances", "days", "models"].map((id) => {
+    const buttons = Array.from({ length: 9 }, (_, column) => node({ dataset: { sort: id, column: String(column) } }));
+    const table = node({
+      scrollLeft: 0,
+      contains(target) { return target === this || buttons.includes(target); },
+      querySelector(selector) { return buttons[Number(selector.match(/data-column="(\d+)"/)?.[1])]; },
+    });
+    Object.defineProperty(table, "outerHTML", { set(value) {
+      element(id).innerHTML = value;
+      if (table.contains(document.activeElement)) document.activeElement = null;
+      table.scrollLeft = 0;
+    } });
+    return [id, table];
+  }));
+  const accountTable = tables.get("accounts");
   const body = { children: [], append(child) { child.isConnected = true; this.children.push(child); } };
   const document = node({
     baseURI, getElementById: element, activeElement: null, documentElement: { dataset: {} },
-    querySelector(selector) { return selector === '[data-table="accounts"]' ? accountTable : null; },
+    querySelector(selector) { return tables.get(selector.match(/^\[data-table="([^"]+)"\]$/)?.[1]) ?? null; },
     body, execCommand: browser.execCommand,
     createElement(tagName) {
       return node({ tagName, isConnected: false, select() { this.selected = true; this.focus(); }, remove() {
@@ -102,7 +108,7 @@ test("manual refresh syncs before reading while ordinary refresh only reads", as
   const calls = [];
   const fetch = async (url, options) => {
     calls.push({ method: options.method, path: url.pathname });
-    const data = url.pathname.endsWith("/dashboard") ? { period: "last_30_days", accounts: [], totals: null, by_model: null, days: null } : { synced: true };
+    const data = url.pathname.endsWith("/dashboard") ? dashboardFixture(url, []) : { synced: true };
     return { ok: true, status: 200, json: async () => ({ data, errors: [] }) };
   };
   const { run } = app("http://localhost/", fetch);
@@ -161,14 +167,12 @@ test("cache hit rate includes cache creation and distinguishes missing from zero
 
 test("cache summary uses combined counters for all accounts and selected-account totals", () => {
   const { run, element } = app();
-  run(`const usageAccounts = [
-    {login:'small',totals:{input_tokens:1,cache_read_input_tokens:9,cache_creation_input_tokens:0}},
-    {login:'large',totals:{input_tokens:90,cache_read_input_tokens:10,cache_creation_input_tokens:0}}
-  ]; renderDashboard({accounts:usageAccounts,totals:{input_tokens:91,cache_read_input_tokens:19,cache_creation_input_tokens:0}});`);
+  run(`const totals = { input_tokens: 91, cache_read_input_tokens: 19, cache_creation_input_tokens: 0 };
+    renderDashboard({ telemetry: { totals } });`);
   assert.ok(element("metrics").innerHTML.includes("17.3%"));
   assert.ok(!element("metrics").innerHTML.includes("50%"));
   assert.equal((element("metrics").innerHTML.match(/class="metric"/g) ?? []).length, 4);
-  run("state.account='small';renderDashboard({accounts:usageAccounts,totals:usageAccounts[0].totals})");
+  run("state.instance='small';renderDashboard({telemetry:{totals:{input_tokens:1,cache_read_input_tokens:9,cache_creation_input_tokens:0}}})");
   assert.ok(element("metrics").innerHTML.includes("90%"));
   assert.equal((element("metrics").innerHTML.match(/class="metric"/g) ?? []).length, 8);
 });
@@ -247,11 +251,11 @@ test("accounts sort by used values descending by default and display quota usage
     {login:'PercentHigh',quota_snapshots:{premium_interactions:{unlimited:false,credits_used:90,quota_remaining:10,entitlement:100,percent_remaining:10}}},
     {login:'RemainingLow',quota_snapshots:{premium_interactions:{unlimited:false,has_quota:false,credits_used:1,quota_remaining:1,entitlement:300}}}
   ]; renderAccounts(accounts);`);
-  const names = () => [...element("accounts").innerHTML.matchAll(/class="text-cell">([^<]+)/g)].map((match) => match[1]);
+  const names = () => [...element("accounts").innerHTML.matchAll(/data-scope-kind="account"[^>]*>([^<]+)/g)].map((match) => match[1]);
   assert.deepEqual(names(), ["Unlimited", "RemainingLow", "AbsoluteHigh", "PercentHigh", "Missing", "ZeroQuota"]);
-  assert.ok(element("accounts").innerHTML.includes(">Usage "));
-  assert.ok(element("accounts").innerHTML.includes(">Total "));
-  assert.ok(!element("accounts").innerHTML.includes("Premium"));
+  assert.ok(element("accounts").innerHTML.includes(">Premium Usage "));
+  assert.ok(element("accounts").innerHTML.includes(">Premium Total "));
+  assert.doesNotMatch(element("accounts").innerHTML, />Tokens |Proxy Requests |Est\. API Cost /);
   assert.ok(!element("accounts").innerHTML.includes('scope="colgroup"'));
   assert.ok(element("accounts").innerHTML.includes('<progress value="90" max="100" aria-label="90% used"></progress><span class="quota-usage-value">90%</span>'));
   assert.ok(element("accounts").innerHTML.includes('<span class="unlimited">Unlimited</span>'));
@@ -260,15 +264,15 @@ test("accounts sort by used values descending by default and display quota usage
   assert.equal(run("quotaUsage({unlimited:false,entitlement:0,quota_remaining:0,percent_remaining:0})"), "—");
 });
 
-test("d toggles only account table names and preserves sorting, focus, scroll, and requests", () => {
+test("d toggles account labels in both tables while preserving sorting, focus, scroll, and requests", () => {
   const calls = [];
   const { run, element, document, accountTable } = app("http://localhost/", (...args) => { calls.push(args); return new Promise(() => {}); });
-  run(`renderDashboard({accounts:[
+  run(`renderDashboard({github_accounts:[
     {login:'account-a',display_name:'Zulu'}, {login:'account-b',display_name:'Alpha'}, {login:'unmapped'}
-  ]}); sorts.accounts = {column:0,direction:1}; redrawTable('accounts'); state.page = 2;`);
-  const names = () => [...element("accounts").innerHTML.matchAll(/class="text-cell">([^<]+)/g)].map((match) => match[1]);
+  ], proxy_instances: [{name:'p1', active_login:'ACCOUNT-A', reachable:true}]}); sorts.accounts = {column:0,direction:1}; redrawTable('accounts'); state.page = 2;`);
+  const names = () => [...element("accounts").innerHTML.matchAll(/data-scope-kind="account"[^>]*>([^<]+)/g)].map((match) => match[1]);
   assert.deepEqual(names(), ["account-a", "account-b", "unmapped"]);
-  const originalOptions = element("account").options;
+  const originalOptions = element("scope").options;
   const otherViews = ["identity", "metrics", "trend", "models", "events"].map((id) => element(id).innerHTML);
   accountTable.scrollLeft = 120;
   const focused = accountTable.querySelector('[data-column="0"]');
@@ -276,6 +280,7 @@ test("d toggles only account table names and preserves sorting, focus, scroll, a
   const requestCount = calls.length;
   assert.equal(document.dispatch("keydown", { key: "d" }).defaultPrevented, true);
   assert.deepEqual(names(), ["Alpha", "unmapped", "Zulu"]);
+  assert.match(element("instances").innerHTML, />Zulu<\/a>/);
   assert.equal(document.activeElement, focused);
   assert.equal(accountTable.scrollLeft, 120);
   assert.equal(run("sorts.accounts.column"), 0);
@@ -283,49 +288,40 @@ test("d toggles only account table names and preserves sorting, focus, scroll, a
   assert.equal(run("state.page"), 2);
   assert.equal(run("state.account"), "");
   assert.equal(calls.length, requestCount);
-  assert.equal(element("account").options, originalOptions);
+  assert.equal(element("scope").options, originalOptions);
   assert.deepEqual(["identity", "metrics", "trend", "models", "events"].map((id) => element(id).innerHTML), otherViews);
   document.dispatch("keydown", { key: "d" });
   assert.deepEqual(names(), ["account-a", "account-b", "unmapped"]);
 });
 
-test("display mode survives refresh and account changes while queries and details retain logins", async () => {
-  const calls = [];
-  const dashboard = { accounts: [{ login: "account-a", display_name: "Alice" }] };
-  const fetch = async (url, options) => {
-    calls.push({ method: options.method, path: url.pathname, account: url.searchParams.get("account") });
-    const data = url.pathname.endsWith("/dashboard") ? dashboard : url.pathname.endsWith("/events") ? { page: 1, total_pages: 1, total: 0, items: [] } : { synced: true };
-    return { ok: true, status: 200, json: async () => ({ data, errors: [] }) };
-  };
+test("display mode survives refresh, toggles identity, and keeps logins in queries", async () => {
+  const { fetch, calls } = controllableFetch([{ login: "account-a", display_name: "Alice", instances: ["Proxy-A"] }]);
   const { run, element, document } = app("http://localhost/", fetch);
-  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise(setImmediate);
   document.dispatch("keydown", { key: "d" });
   await run("refresh(true)");
-  assert.ok(element("accounts").innerHTML.includes('class="text-cell">Alice'));
-  element("account").value = "account-a";
-  element("account").dispatch("change");
-  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(element("accounts").innerHTML, />Alice<\/a>/);
+  element("scope").value = "account:account-a";
+  element("scope").dispatch("change");
+  await new Promise(setImmediate);
   assert.equal(element("accounts-section").hidden, true);
-  assert.ok(element("identity").innerHTML.includes("<h2>account-a</h2>"));
-  assert.deepEqual(element("account").options.map((option) => [option.text, option.value]), [["All accounts", ""], ["account-a", "account-a"]]);
+  assert.match(element("identity").innerHTML, /data-login="account-a">Alice<\/h3>/);
+  assert.deepEqual(element("scope").options.map((option) => [option.text, option.value]), [["All", ""], ["account-a", "account:account-a"], ["Proxy-A", "instance:Proxy-A"]]);
   assert.deepEqual(calls.slice(-2), [
-    { method: "GET", path: "/api/v1/dashboard", account: "account-a" },
-    { method: "GET", path: "/api/v1/events", account: "account-a" },
+    "GET dashboard period=last_30_days&account=account-a",
+    "GET events instance=Proxy-A&period=last_30_days&page=1&page_size=20",
   ]);
+  element("identity-account").dataset = { login: "account-a" };
   document.dispatch("keydown", { key: "d" });
-  assert.equal(run("state.showAccountNames"), true);
-  element("account").value = "";
-  element("account").dispatch("change");
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(element("accounts").innerHTML.includes('class="text-cell">Alice'));
-  const reloaded = app("http://localhost/", fetch);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(reloaded.element("accounts").innerHTML.includes('class="text-cell">account-a'));
+  assert.equal(run("state.showAccountNames"), false);
+  assert.equal(element("identity-account").textContent, "account-a");
+  document.dispatch("keydown", { key: "d" });
+  assert.equal(element("identity-account").textContent, "Alice");
 });
 
 test("account shortcut ignores editing, modifiers, composition, repeats, unavailable mappings, and loading", () => {
   const { run, element, document } = app();
-  run("renderAccounts([{login:'account-a',display_name:'Alice'}])");
+  run("renderDashboard({github_accounts:[{login:'account-a',display_name:'Alice'}]})");
   for (const event of [
     { key: "x" }, { ctrlKey: true }, { metaKey: true }, { altKey: true },
     { repeat: true }, { isComposing: true }, { defaultPrevented: true },
@@ -337,29 +333,22 @@ test("account shortcut ignores editing, modifiers, composition, repeats, unavail
     assert.equal(element("accounts").innerHTML, before);
     assert.equal(run("state.showAccountNames"), false);
   }
-  element("accounts-section").hidden = true;
-  document.dispatch("keydown", { key: "d" });
-  assert.equal(run("state.showAccountNames"), false);
-  element("accounts-section").hidden = false;
-  run("renderAccounts([{login:'unmapped'}])");
-  document.dispatch("keydown", { key: "d" });
-  assert.equal(run("state.showAccountNames"), false);
-  run("renderAccounts([{login:'account-a',display_name:'Alice'}]); tableViews.clear()");
+  run("renderDashboard({github_accounts:[{login:'unmapped'}]})");
   document.dispatch("keydown", { key: "d" });
   assert.equal(run("state.showAccountNames"), false);
 });
 
 test("display names disambiguate duplicate labels and escape HTML", () => {
   const { run, element, document } = app();
-  run(`renderAccounts([
+  run(`renderDashboard({github_accounts:[
     {login:'account-a',display_name:'Alice'}, {login:'account-b',display_name:'Alice'},
     {login:'Alice'}, {login:'account-c',display_name:'<img src=x onerror=alert(1)>'}
-  ])`);
+  ]})`);
   document.dispatch("keydown", { key: "D" });
   const html = element("accounts").innerHTML;
-  assert.ok(html.includes('class="text-cell">Alice (account-a)'));
-  assert.ok(html.includes('class="text-cell">Alice (account-b)'));
-  assert.ok(html.includes('class="text-cell">Alice</td>'));
+  assert.ok(html.includes('>Alice (account-a)</a>'));
+  assert.ok(html.includes('>Alice (account-b)</a>'));
+  assert.ok(html.includes('>Alice</a>'));
   assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt;"));
   assert.ok(!html.includes("<img"));
 });
@@ -412,7 +401,7 @@ test("account quota absolute values remain independently sortable", () => {
     {login:'PercentHigh',quota_snapshots:{premium_interactions:{unlimited:false,credits_used:90,remaining:700,quota_remaining:10,entitlement:100,percent_remaining:10}}},
     {login:'RemainingLow',quota_snapshots:{premium_interactions:{unlimited:false,credits_used:1,remaining:50,quota_remaining:1,entitlement:300,percent_remaining:0.3}}}
   ]; sorts.accounts = {column:3,direction:-1}; renderAccounts(accounts);`);
-  const names = () => [...element("accounts").innerHTML.matchAll(/class="text-cell">([^<]+)/g)].map((match) => match[1]);
+  const names = () => [...element("accounts").innerHTML.matchAll(/data-scope-kind="account"[^>]*>([^<]+)/g)].map((match) => match[1]);
   assert.deepEqual(names(), ["RemainingLow", "AbsoluteHigh", "PercentHigh", "Missing", "Unlimited", "ZeroQuota"]);
   run("sorts.accounts = {column:2,direction:-1}; renderAccounts(accounts)");
   assert.deepEqual(names(), ["RemainingLow", "PercentHigh", "AbsoluteHigh", "Missing", "Unlimited", "ZeroQuota"]);
@@ -579,19 +568,19 @@ test("filters follow the page URL and browser history", async () => {
   const calls = [];
   const fetch = async (url) => {
     calls.push(`${url.pathname}?${url.searchParams}`);
-    const data = url.pathname.endsWith("/dashboard") ? { accounts: [{ login: "account-a" }] } : { page: 1, total_pages: 1, total: 0, items: [] };
+    const data = url.pathname.endsWith("/dashboard") ? dashboardFixture(url) : { page: 1, total_pages: 1, total: 0, items: [] };
     return { ok: true, status: 200, json: async () => ({ data, errors: [] }) };
   };
   const { element, historyCalls, location, popstate } = app("http://localhost/copilot/?account=account-a&period=last_7_days", fetch);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls[0], "/copilot/api/v1/dashboard?period=last_7_days&account=account-a");
-  assert.equal(element("account").value, "account-a");
+  assert.equal(element("scope").value, "account:account-a");
   assert.equal(element("period").value, "last_7_days");
   assert.deepEqual(historyCalls, []);
   element("period").value = "last_30_days";
   element("period").dispatch("change");
-  element("account").value = "";
-  element("account").dispatch("change");
+  element("scope").value = "";
+  element("scope").dispatch("change");
   assert.deepEqual(historyCalls, [["push", "http://localhost/copilot/?account=account-a"], ["push", "http://localhost/copilot/"]]);
   await new Promise((resolve) => setImmediate(resolve));
   calls.length = 0;
@@ -612,14 +601,27 @@ test("invalid URL periods fall back to the default without adding history", () =
   assert.deepEqual(calls, ["last_30_days"]);
 });
 
+function dashboardFixture(url, accounts = ["account-a"], models) {
+  const github_accounts = accounts.map((a) => typeof a === "string" ? { login: a, instances: [a] } : a);
+  const proxy_instances = github_accounts.flatMap((a) => a.instances.map((name) => ({ name, active_login: a.login, reachable: true, totals: { request_count: 45 } })));
+  const account = github_accounts.find((a) => a.login.toLowerCase() === url.searchParams.get("account")?.toLowerCase());
+  const instance = url.searchParams.get("instance");
+  const live_instance = instance || (account?.instances.length === 1 ? account.instances[0] : null);
+  return {
+    github_accounts, proxy_instances, proxy_models: live_instance ? models : null,
+    scope: { kind: instance ? "instance" : account ? "account" : "all", account: account?.login, instance, live_instance },
+    telemetry: { totals: { total_tokens: 1234 } },
+  };
+}
+
 function controllableFetch(accounts = ["account-a"], models) {
   const pending = new Set(), calls = [];
   const fetch = async (url, options) => {
     const route = url.pathname.split("/").pop();
     calls.push(`${options.method} ${route} ${url.searchParams}`);
     if (pending.has(route)) return new Promise(() => {});
-    const data = route === "dashboard" ? { accounts: accounts.map((login) => ({ login })), totals: { total_tokens: 1234 }, supported_models: url.searchParams.has("account") ? models : null }
-      : route === "events" ? { page: Number(url.searchParams.get("page")), total_pages: 3, total: 45, items: [{ model: `${url.searchParams.get("account")}-p${url.searchParams.get("page")}` }] } : { synced: true };
+    const data = route === "dashboard" ? dashboardFixture(url, accounts, models)
+      : route === "events" ? { page: Number(url.searchParams.get("page")), total_pages: 3, total: 45, items: [{ model: `${url.searchParams.get("instance")}-p${url.searchParams.get("page")}` }] } : { synced: true };
     return { ok: true, status: 200, json: async () => ({ data, errors: [] }) };
   };
   return { fetch, pending, calls };
@@ -669,8 +671,8 @@ test("events are replaced only when the account or period changes", async () => 
   element("controls").dispatch("submit");
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(element("events").innerHTML, events);
-  element("account").value = "account-b";
-  element("account").dispatch("change");
+  element("scope").value = "account:account-b";
+  element("scope").dispatch("change");
   await new Promise((resolve) => setImmediate(resolve));
   assert.ok(element("events").innerHTML.includes("Loading events…"));
   assert.ok(!element("events").innerHTML.includes("account-a-p1"));
@@ -688,7 +690,7 @@ test("account URLs adopt the canonical login so in-page links do not reload", as
   popstate();
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, []);
-  assert.deepEqual(element("account").options.map((option) => option.value), ["", "account-a"]);
+  assert.deepEqual(element("scope").options.map((option) => option.value), ["", "account:account-a", "instance:account-a"]);
 });
 
 test("supported models are expanded by default for a single account and hidden for all accounts", async () => {
@@ -712,8 +714,8 @@ test("supported models are expanded by default for a single account and hidden f
   assert.equal(body.hidden, false);
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
   assert.equal(toggle.textContent, "Hide");
-  element("account").value = "";
-  element("account").dispatch("change");
+  element("scope").value = "";
+  element("scope").dispatch("change");
   await new Promise(setImmediate);
   assert.equal(element("supported-models-section").hidden, true);
   assert.equal(run("currentSupportedModels"), null);
@@ -771,8 +773,8 @@ test("supported models reset the toggle state and filter when navigation changes
     assert.match(element("supported-models").innerHTML, /model-b/);
   };
   collapseAndFilter();
-  element("account").value = "Bob";
-  element("account").dispatch("change");
+  element("scope").value = "account:Bob";
+  element("scope").dispatch("change");
   await new Promise(setImmediate);
   assertReset();
   collapseAndFilter();
@@ -837,13 +839,13 @@ test("supported models distinguish an unavailable catalog from an empty one", ()
     assert.equal(count.textContent, "Unavailable");
     assert.equal(toolbar.hidden, true);
     assert.equal(match.textContent, "");
-    assert.match(list.innerHTML, /Supported models unavailable\./);
+    assert.match(list.innerHTML, /Proxy models unavailable\./);
   }
   run("renderSupportedModels([])");
   assert.equal(count.textContent, "0 models");
   assert.equal(toolbar.hidden, true);
   assert.equal(match.textContent, "");
-  assert.match(list.innerHTML, /No supported models reported for this account\./);
+  assert.match(list.innerHTML, /No models reported by this proxy\./);
 });
 
 function modelCopyHarness(browser) {
@@ -950,24 +952,21 @@ test("data source errors are summarized above the usage content", () => {
 
 test("an empty account list explains discovery unless data sources failed", () => {
   const { run, element } = app();
-  run("renderDashboard({accounts:[]})");
-  assert.ok(element("accounts").innerHTML.includes("Add endpoints to the endpoints file"));
-  run("state.dashboardErrors = [{target:'a',operation:'usage',message:'x'}]; renderDashboard({accounts:[]})");
-  assert.ok(element("accounts").innerHTML.includes("No accounts available."));
+  run("renderDashboard({github_accounts:[]})");
+  assert.ok(element("accounts").innerHTML.includes("Configure endpoints"));
+  run("state.dashboardErrors = [{target:'a',operation:'usage',message:'x'}]; renderDashboard({github_accounts:[]})");
+  assert.ok(element("accounts").innerHTML.includes("GitHub quotas unavailable."));
 });
 
-test("the update time is shown above the usage summary and includes the date for other days", () => {
+test("snapshot status and telemetry badges use dashboard metadata", () => {
   const { run, element } = app();
-  const today = Date.now(), earlier = today - 3 * 24 * 60 * 60 * 1000;
-  const account = "{login:'account-a',copilot_plan:'business',quota_reset_date:'2026-12-01'}";
-  run(`renderDashboard({accounts:[${account}],updated_at_ms:${today}})`);
-  assert.equal(element("updated").textContent, `Updated ${new Date(today).toLocaleTimeString("en-US")}`);
-  run(`renderDashboard({accounts:[${account}],updated_at_ms:${earlier}})`);
-  assert.equal(element("updated").textContent, `Updated ${new Date(earlier).toLocaleString("en-US")}`);
-  run(`state.account = 'account-a'; renderDashboard({accounts:[${account}],updated_at_ms:${today}})`);
-  assert.equal(element("updated").textContent, `Updated ${new Date(today).toLocaleTimeString("en-US")}`);
-  run("renderDashboard(null)");
-  assert.equal(element("updated").textContent, "");
+  run(`renderDashboard({meta:{ snapshot_at_ms: Date.now(), sync_interval_ms: 600000, telemetry_source: 'dashboard_sqlite', timezone: 'Asia/Shanghai' }})`);
+  assert.match(element("snapshot-status").textContent, /^Snapshot \d\d:\d\d:\d\d · Auto-sync 10m$/);
+  assert.equal(element("telemetry-source").textContent, "Dashboard SQLite Archive");
+  assert.equal(element("telemetry-timezone").textContent, "TZ Asia/Shanghai");
+  run("renderDashboard({meta:{telemetry_source:'proxy_snapshot'}})");
+  assert.equal(element("snapshot-status").textContent, "Snapshot unavailable · Auto-sync off");
+  assert.equal(element("telemetry-source").textContent, "Proxy Local DB");
 });
 
 test("theme button cycles auto, light, and dark, and the head script restores the choice on reload", () => {
@@ -997,4 +996,87 @@ test("theme changes still apply when browser storage is unavailable", () => {
   assert.equal(element("theme").title, "Auto theme (click for Light)");
   element("theme").dispatch("click");
   assert.equal(document.documentElement.dataset.theme, "light");
+});
+
+test("a conflicting bookmark resets to All and preserves the period", () => {
+  const { calls, fetch } = controllableFetch();
+  const { element, historyCalls } = app("http://localhost/copilot/?account=&instance=Proxy-A&period=today", fetch);
+  assert.deepEqual(historyCalls, [["replace", "http://localhost/copilot/?period=today"]]);
+  assert.deepEqual(calls, ["GET dashboard period=today"]);
+  assert.equal(element("scope").value, "");
+  assert.equal(element("period").value, "today");
+});
+
+test("multi-instance accounts show the instance picker and drill down to live telemetry", async () => {
+  const { fetch, calls } = controllableFetch([{ login: "Alice", instances: ["Proxy One", "proxy:two"] }], [{ id: "model-a" }]);
+  const { element, location } = app("http://localhost/?account=Alice&period=this_week", fetch);
+  await new Promise(setImmediate);
+  assert.equal(element("instances-section").hidden, false);
+  assert.equal(element("live-selector").hidden, false);
+  assert.equal(element("events-section").hidden, true);
+  assert.match(element("live-selector").innerHTML, /\?instance=Proxy\+One&amp;period=this_week/);
+  assert.deepEqual(element("scope").children.slice(1).map((group) => group.label), ["GitHub Accounts", "Proxy Instances"]);
+  assert.deepEqual(calls, ["GET dashboard period=this_week&account=Alice"]);
+  const pill = element("test-instance-pill");
+  pill.dataset = { scopeKind: "instance", scopeValue: "proxy:two" };
+  assert.equal(element("content").dispatch("click", { target: pill }).defaultPrevented, true);
+  await new Promise(setImmediate);
+  assert.equal(location.search, "?instance=proxy%3Atwo&period=this_week");
+  assert.equal(element("instances-section").hidden, true);
+  assert.equal(element("live-selector").hidden, true);
+  assert.equal(element("events-section").hidden, false);
+  assert.equal(element("events-period").textContent, "Period: This week");
+  assert.match(element("supported-models").innerHTML, /model-a/);
+  assert.deepEqual(calls.slice(-2), [
+    "GET dashboard period=this_week&instance=proxy%3Atwo",
+    "GET events instance=proxy%3Atwo&period=this_week&page=1&page_size=20",
+  ]);
+  element("next").dispatch("click");
+  await new Promise(setImmediate);
+  element("reload-events").dispatch("click");
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.slice(-2), [
+    "GET events instance=proxy%3Atwo&period=this_week&page=2&page_size=20",
+    "GET events instance=proxy%3Atwo&period=this_week&page=1&page_size=20",
+  ]);
+});
+
+test("the quota domain stays separate from period controls and unavailable proxies remain selectable", () => {
+  const { run, element } = app();
+  assert.doesNotMatch(indexHTML.match(/<form id="controls"[\s\S]*?<\/form>/)[0], /id="period"/);
+  assert.match(indexHTML, /Official GitHub Quotas[\s\S]*?GitHub API[\s\S]*?Billing cycle · Not affected by period filter/);
+  assert.match(indexHTML, /Proxy Local Telemetry[\s\S]*?id="period"[\s\S]*?Live from Proxy/);
+  run(`const proxies = [{ name: 'Offline', reachable: false, active_login: null, totals: null },
+    { name: 'Proxy only', reachable: true, active_login: null, totals: { total_tokens: 42 } }];
+    renderDashboard({ proxy_instances: proxies, telemetry: { totals: proxies[1].totals } });`);
+  assert.match(element("instances").innerHTML, /data-scope-value="Offline">Offline<\/a><\/td><td><span class="badge unavailable">Unavailable/);
+  assert.match(element("instances").innerHTML, /data-scope-value="Proxy only"/);
+  run(`state.instance = 'Proxy only'; renderDashboard({ proxy_instances: proxies, telemetry: { totals: proxies[1].totals },
+    scope: { kind: 'instance', live_instance: 'Proxy only' }, proxy_models: [{ id: 'model-local' }] });`);
+  assert.match(element("identity").innerHTML, /GitHub quotas unavailable/);
+  assert.match(element("metrics").innerHTML, /42/);
+  assert.match(element("supported-models").innerHTML, /model-local/);
+  assert.equal(element("events-section").hidden, false);
+});
+
+test("events display provider or source and explain mismatches against the live instance", () => {
+  const { run, element } = app();
+  run(`const events = { page: 1, total_pages: 1, total: 3, items: [
+    { provider_name: 'Third Party', source: 'ignored' }, { provider_name: '', source: 'CLI' }, {}
+  ] };
+  liveTotals = { request_count: 5 };
+  renderEvents(events, { fetched_at_ms: Date.now() });`);
+  assert.match(element("events").innerHTML, /scope="col">Source<\/th>/);
+  assert.match(element("events").innerHTML, /<td>Third Party<\/td>/);
+  assert.match(element("events").innerHTML, /<td>CLI<\/td>/);
+  assert.doesNotMatch(element("events").innerHTML, /ignored/);
+  assert.match(element("events-fetched").textContent, /^Fetched \d\d:\d\d:\d\d$/);
+  assert.equal(element("events-mismatch").hidden, false);
+  assert.match(element("events-mismatch").textContent, /3 requests.*5.*pruned/);
+  run("liveTotals.request_count = 2; renderEvents(events)");
+  assert.match(element("events-mismatch").textContent, /snapshot may lag.*Refresh/);
+  run("liveTotals.request_count = 3; renderEvents(events)");
+  assert.equal(element("events-mismatch").hidden, true);
+  run("liveTotals = null; renderEvents(events)");
+  assert.equal(element("events-mismatch").hidden, true);
 });

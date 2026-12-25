@@ -16,7 +16,7 @@ import (
 	"github.com/NERVEbing/copilot-api-dashboard/internal/upstream"
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 type Store struct {
 	db *sql.DB
@@ -50,7 +50,7 @@ func (s *Store) initialize(ctx context.Context) error {
 		return errors.New("cannot read database schema version")
 	}
 	if version != 0 && version != schemaVersion {
-		return fmt.Errorf("unsupported database schema version %d", version)
+		return fmt.Errorf("unsupported database schema version %d (expected %d)", version, schemaVersion)
 	}
 	statements := []string{
 		"PRAGMA journal_mode = WAL",
@@ -64,23 +64,14 @@ func (s *Store) initialize(ctx context.Context) error {
 			normalized_url TEXT NOT NULL,
 			last_seen_ms INTEGER NOT NULL
 		)`,
-		`CREATE TABLE IF NOT EXISTS accounts (
-			id INTEGER PRIMARY KEY,
-			source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-			login_key TEXT NOT NULL,
-			login TEXT NOT NULL,
-			first_seen_ms INTEGER NOT NULL,
-			last_seen_ms INTEGER NOT NULL,
-			UNIQUE(source_id, login_key)
-		)`,
 		`CREATE TABLE IF NOT EXISTS usage_segments (
 			id INTEGER PRIMARY KEY,
-			account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+			source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
 			ordinal INTEGER NOT NULL,
 			start_date TEXT NOT NULL,
 			first_seen_ms INTEGER NOT NULL,
 			last_seen_ms INTEGER NOT NULL,
-			UNIQUE(account_id, ordinal)
+			UNIQUE(source_id, ordinal)
 		)`,
 		`CREATE TABLE IF NOT EXISTS daily_usage (
 			segment_id INTEGER NOT NULL REFERENCES usage_segments(id) ON DELETE CASCADE,
@@ -161,7 +152,7 @@ type persistedDay struct {
 	models      map[string]upstream.Totals
 }
 
-func (s *Store) SaveDaily(ctx context.Context, sourceType, name, normalizedURL, login string, daily *upstream.Daily) error {
+func (s *Store) SaveDaily(ctx context.Context, sourceType, name, normalizedURL string, daily *upstream.Daily) error {
 	if err := validateDaily(daily); err != nil {
 		return err
 	}
@@ -179,7 +170,7 @@ func (s *Store) SaveDaily(ctx context.Context, sourceType, name, normalizedURL, 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	accountID, now, err := persistAccount(ctx, tx, sourceType, name, normalizedURL, login)
+	sourceID, now, err := persistSource(ctx, tx, sourceType, name, normalizedURL)
 	if err != nil {
 		return err
 	}
@@ -190,12 +181,12 @@ func (s *Store) SaveDaily(ctx context.Context, sourceType, name, normalizedURL, 
 		return nil
 	}
 
-	segment, err := latestSegment(ctx, tx, accountID)
+	segment, err := latestSegment(ctx, tx, sourceID)
 	if err != nil {
 		return err
 	}
 	if segment == nil {
-		segment, err = createSegment(ctx, tx, accountID, 0, days[0].Date, now)
+		segment, err = createSegment(ctx, tx, sourceID, 0, days[0].Date, now)
 		if err != nil {
 			return err
 		}
@@ -224,7 +215,7 @@ func (s *Store) SaveDaily(ctx context.Context, sourceType, name, normalizedURL, 
 			return errors.New("cannot update usage segment")
 		}
 	} else {
-		segment, err = createSegment(ctx, tx, accountID, segment.ordinal+1, resetDate, now)
+		segment, err = createSegment(ctx, tx, sourceID, segment.ordinal+1, resetDate, now)
 		if err != nil {
 			return err
 		}
@@ -259,7 +250,7 @@ func validateDaily(daily *upstream.Daily) error {
 	return nil
 }
 
-func persistAccount(ctx context.Context, tx *sql.Tx, sourceType, name, normalizedURL, login string) (int64, int64, error) {
+func persistSource(ctx context.Context, tx *sql.Tx, sourceType, name, normalizedURL string) (int64, int64, error) {
 	now := time.Now().UnixMilli()
 	sourceID, found, err := resolveSourceID(ctx, tx, name, normalizedURL)
 	if err != nil {
@@ -282,17 +273,7 @@ func persistAccount(ctx context.Context, tx *sql.Tx, sourceType, name, normalize
 			return 0, 0, errors.New("cannot resolve persisted source")
 		}
 	}
-	loginKey := strings.ToLower(login)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO accounts(source_id, login_key, login, first_seen_ms, last_seen_ms)
-		VALUES(?, ?, ?, ?, ?)
-		ON CONFLICT(source_id, login_key) DO UPDATE SET login=excluded.login, last_seen_ms=excluded.last_seen_ms`, sourceID, loginKey, login, now, now); err != nil {
-		return 0, 0, errors.New("cannot persist account")
-	}
-	var accountID int64
-	if err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE source_id = ? AND login_key = ?", sourceID, loginKey).Scan(&accountID); err != nil {
-		return 0, 0, errors.New("cannot resolve persisted account")
-	}
-	return accountID, now, nil
+	return sourceID, now, nil
 }
 
 func resolveSourceID(ctx context.Context, tx *sql.Tx, name, normalizedURL string) (int64, bool, error) {
@@ -338,10 +319,10 @@ func resolveSourceID(ctx context.Context, tx *sql.Tx, name, normalizedURL string
 	return 0, false, nil
 }
 
-func latestSegment(ctx context.Context, tx *sql.Tx, accountID int64) (*usageSegment, error) {
+func latestSegment(ctx context.Context, tx *sql.Tx, sourceID int64) (*usageSegment, error) {
 	var segment usageSegment
 	err := tx.QueryRowContext(ctx, `SELECT id, ordinal, start_date FROM usage_segments
-		WHERE account_id = ? ORDER BY ordinal DESC LIMIT 1`, accountID).Scan(&segment.id, &segment.ordinal, &segment.startDate)
+		WHERE source_id = ? ORDER BY ordinal DESC LIMIT 1`, sourceID).Scan(&segment.id, &segment.ordinal, &segment.startDate)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -351,9 +332,9 @@ func latestSegment(ctx context.Context, tx *sql.Tx, accountID int64) (*usageSegm
 	return &segment, nil
 }
 
-func createSegment(ctx context.Context, tx *sql.Tx, accountID int64, ordinal int, startDate string, now int64) (*usageSegment, error) {
-	result, err := tx.ExecContext(ctx, `INSERT INTO usage_segments(account_id, ordinal, start_date, first_seen_ms, last_seen_ms)
-		VALUES(?, ?, ?, ?, ?)`, accountID, ordinal, startDate, now, now)
+func createSegment(ctx context.Context, tx *sql.Tx, sourceID int64, ordinal int, startDate string, now int64) (*usageSegment, error) {
+	result, err := tx.ExecContext(ctx, `INSERT INTO usage_segments(source_id, ordinal, start_date, first_seen_ms, last_seen_ms)
+		VALUES(?, ?, ?, ?, ?)`, sourceID, ordinal, startDate, now, now)
 	if err != nil {
 		return nil, errors.New("cannot create usage segment")
 	}
@@ -649,7 +630,18 @@ func periodStart(period string, now time.Time) int64 {
 	return start.UnixMilli()
 }
 
-func (s *Store) LoadDaily(ctx context.Context, name, normalizedURL, login, period string, now time.Time) ([]upstream.Day, bool, error) {
+// HasSnapshot checks source metadata without loading archived usage.
+func (s *Store) HasSnapshot(ctx context.Context, name, normalizedURL string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, errors.New("cannot begin persistence read transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, found, err := resolveSourceID(ctx, tx, name, normalizedURL)
+	return found, err
+}
+
+func (s *Store) LoadDaily(ctx context.Context, name, normalizedURL, period string, now time.Time) ([]upstream.Day, bool, error) {
 	start, end := periodStart(period, now), now.UnixMilli()+1
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -666,25 +658,13 @@ func (s *Store) LoadDaily(ctx context.Context, name, normalizedURL, login, perio
 		}
 		return nil, false, nil
 	}
-	var accountID int64
-	err = tx.QueryRowContext(ctx, `SELECT id FROM accounts
-		WHERE source_id = ? AND login_key = ?`, sourceID, strings.ToLower(login)).Scan(&accountID)
-	if errors.Is(err, sql.ErrNoRows) {
-		if err := tx.Commit(); err != nil {
-			return nil, false, errors.New("cannot commit persistence read transaction")
-		}
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, errors.New("cannot resolve persisted account")
-	}
 	rows, err := tx.QueryContext(ctx, `SELECT d.date, d.start_ms, d.end_ms, d.input_tokens,
 		d.output_tokens, d.cache_read_input_tokens, d.cache_creation_input_tokens,
 		d.request_count, d.total_tokens, d.total_nano_aiu
 	FROM daily_usage d
 	JOIN usage_segments g ON g.id = d.segment_id
-	WHERE g.account_id = ? AND d.start_ms >= ? AND d.start_ms < ?
-	ORDER BY d.date, g.ordinal`, accountID, start, end)
+	WHERE g.source_id = ? AND d.start_ms >= ? AND d.start_ms < ?
+	ORDER BY d.date, g.ordinal`, sourceID, start, end)
 	if err != nil {
 		return nil, false, errors.New("cannot read persisted usage")
 	}
@@ -731,10 +711,10 @@ func (s *Store) LoadDaily(ctx context.Context, name, normalizedURL, login, perio
 		}
 		return days, true, nil
 	}
-	if err := s.loadCosts(ctx, tx, accountID, start, end, days, byDate); err != nil {
+	if err := s.loadCosts(ctx, tx, sourceID, start, end, days, byDate); err != nil {
 		return nil, false, err
 	}
-	if err := s.loadModels(ctx, tx, accountID, start, end, days, byDate); err != nil {
+	if err := s.loadModels(ctx, tx, sourceID, start, end, days, byDate); err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -769,13 +749,13 @@ func addStoredTotals(dst *upstream.Totals, src upstream.Totals) {
 	}
 }
 
-func (s *Store) loadCosts(ctx context.Context, tx *sql.Tx, accountID, start, end int64, days []upstream.Day, byDate map[string]int) error {
+func (s *Store) loadCosts(ctx context.Context, tx *sql.Tx, sourceID, start, end int64, days []upstream.Day, byDate map[string]int) error {
 	rows, err := tx.QueryContext(ctx, `SELECT c.date, c.currency, c.total_cost_nanos
 	FROM daily_usage_costs c
 	JOIN daily_usage d ON d.segment_id = c.segment_id AND d.date = c.date
 	JOIN usage_segments g ON g.id = c.segment_id
-	WHERE g.account_id = ? AND d.start_ms >= ? AND d.start_ms < ?
-	ORDER BY c.date, c.currency`, accountID, start, end)
+	WHERE g.source_id = ? AND d.start_ms >= ? AND d.start_ms < ?
+	ORDER BY c.date, c.currency`, sourceID, start, end)
 	if err != nil {
 		return errors.New("cannot read persisted costs")
 	}
@@ -799,15 +779,15 @@ func (s *Store) loadCosts(ctx context.Context, tx *sql.Tx, accountID, start, end
 	return nil
 }
 
-func (s *Store) loadModels(ctx context.Context, tx *sql.Tx, accountID, start, end int64, days []upstream.Day, byDate map[string]int) error {
+func (s *Store) loadModels(ctx context.Context, tx *sql.Tx, sourceID, start, end int64, days []upstream.Day, byDate map[string]int) error {
 	rows, err := tx.QueryContext(ctx, `SELECT m.date, m.model, m.input_tokens, m.output_tokens,
 		m.cache_read_input_tokens, m.cache_creation_input_tokens, m.request_count,
 		m.total_tokens, m.total_nano_aiu
 	FROM daily_model_usage m
 	JOIN daily_usage d ON d.segment_id = m.segment_id AND d.date = m.date
 	JOIN usage_segments g ON g.id = m.segment_id
-	WHERE g.account_id = ? AND d.start_ms >= ? AND d.start_ms < ?
-	ORDER BY m.date, m.model`, accountID, start, end)
+	WHERE g.source_id = ? AND d.start_ms >= ? AND d.start_ms < ?
+	ORDER BY m.date, m.model`, sourceID, start, end)
 	if err != nil {
 		return errors.New("cannot read persisted model usage")
 	}
@@ -843,8 +823,8 @@ func (s *Store) loadModels(ctx context.Context, tx *sql.Tx, accountID, start, en
 	FROM daily_model_costs c
 	JOIN daily_usage d ON d.segment_id = c.segment_id AND d.date = c.date
 	JOIN usage_segments g ON g.id = c.segment_id
-	WHERE g.account_id = ? AND d.start_ms >= ? AND d.start_ms < ?
-	ORDER BY c.date, c.model, c.currency`, accountID, start, end)
+	WHERE g.source_id = ? AND d.start_ms >= ? AND d.start_ms < ?
+	ORDER BY c.date, c.model, c.currency`, sourceID, start, end)
 	if err != nil {
 		return errors.New("cannot read persisted model costs")
 	}
