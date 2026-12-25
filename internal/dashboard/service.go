@@ -57,13 +57,14 @@ type Day struct {
 }
 
 type Data struct {
-	Period          string           `json:"period"`
-	SelectedAccount *string          `json:"selected_account"`
-	Accounts        []Account        `json:"accounts"`
-	UpdatedAtMS     *int64           `json:"updated_at_ms"`
-	Totals          *upstream.Totals `json:"totals"`
-	Models          []upstream.Model `json:"by_model"`
-	Days            []Day            `json:"days"`
+	Period          string                  `json:"period"`
+	SelectedAccount *string                 `json:"selected_account"`
+	Accounts        []Account               `json:"accounts"`
+	UpdatedAtMS     *int64                  `json:"updated_at_ms"`
+	Totals          *upstream.Totals        `json:"totals"`
+	Models          []upstream.Model        `json:"by_model"`
+	Days            []Day                   `json:"days"`
+	SupportedModels []upstream.CatalogModel `json:"supported_models"`
 }
 
 type Response struct {
@@ -80,7 +81,9 @@ type resolved struct {
 	endpoint discovery.Endpoint
 	usage    *upstream.Usage
 	// periods holds token usage by period when persistence is disabled.
-	periods map[string]*periodUsage
+	periods   map[string]*periodUsage
+	models    []upstream.CatalogModel
+	modelsErr error
 }
 
 type periodUsage struct {
@@ -88,8 +91,8 @@ type periodUsage struct {
 	err   error
 }
 
-// accountSnapshot is one complete round of discovery, /usage, and, without persistence, token usage.
-// Token usage is kept only for the login that its endpoint reported both before and after the reads.
+// accountSnapshot is one round of discovery, /usage, /models, and, without persistence, token usage.
+// Models and token usage are kept only for the login reported both before and after the reads.
 // A snapshot is never modified after it is stored.
 type accountSnapshot struct {
 	accounts []resolved
@@ -109,7 +112,7 @@ func failure(e discovery.Endpoint, operation string, err error) discovery.Failur
 	return discovery.Failure{Target: e.Name, Operation: operation, Message: err.Error()}
 }
 
-// resolve discovers endpoints and reads their accounts. With tokens, it also reads token usage for every
+// resolve discovers endpoints and reads their accounts and supported models. With tokens, it also reads token usage for every
 // period, so that the dashboard can serve any period from the same round as the login. previous holds the
 // logins observed by the previous round; the returned map holds the logins observed by this one.
 func (s *Service) resolve(ctx context.Context, tokens bool, previous map[string]string) ([]resolved, []discovery.Failure, map[string]string) {
@@ -124,11 +127,8 @@ func (s *Service) resolve(ctx context.Context, tokens bool, previous map[string]
 	for i, e := range endpoints {
 		results[i].endpoint = e
 		wg.Go(func() {
-			if tokens {
-				results[i].usage, results[i].periods, errs[i] = s.readEndpoint(ctx, e, previous[endpointKey(e)])
-			} else {
-				results[i].usage, errs[i] = s.Upstream.Usage(ctx, e)
-			}
+			result := &results[i]
+			result.usage, result.periods, result.models, result.modelsErr, errs[i] = s.readEndpoint(ctx, e, tokens, previous[endpointKey(e)])
 		})
 	}
 	wg.Wait()
@@ -153,46 +153,49 @@ func (s *Service) resolve(ctx context.Context, tokens bool, previous map[string]
 	return accounts, failures, observed
 }
 
-// readEndpoint reads token usage for every period between two /usage calls that report the same login.
-// The first of them is the login that the previous round observed last, or a new call when there is none.
-// If the logins differ, the endpoint is read once more; a second change leaves its usage unavailable.
-func (s *Service) readEndpoint(ctx context.Context, e discovery.Endpoint, before string) (*upstream.Usage, map[string]*periodUsage, error) {
+// readEndpoint confirms the login after reading models and, in live mode, token usage.
+// It starts from the previous round's login or reads /usage when there is none.
+// It retries once if the account changes. A second change leaves the models and token usage unavailable.
+func (s *Service) readEndpoint(ctx context.Context, e discovery.Endpoint, withPeriods bool, before string) (*upstream.Usage, map[string]*periodUsage, []upstream.CatalogModel, error, error) {
 	if before == "" {
 		usage, err := s.Upstream.Usage(ctx, e)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		before = usage.Login
 	}
 	for attempt := 0; ; attempt++ {
-		periods := s.readPeriods(ctx, e)
+		var periods map[string]*periodUsage
+		var models []upstream.CatalogModel
+		var modelsErr error
+		if withPeriods {
+			periods = make(map[string]*periodUsage, len(upstream.Periods))
+			var wg sync.WaitGroup
+			for _, period := range upstream.Periods {
+				result := &periodUsage{}
+				periods[period] = result
+				wg.Go(func() { result.daily, result.err = s.Upstream.Daily(ctx, e, period) })
+			}
+			wg.Go(func() { models, modelsErr = s.Upstream.Models(ctx, e) })
+			wg.Wait()
+		} else {
+			models, modelsErr = s.Upstream.Models(ctx, e)
+		}
 		usage, err := s.Upstream.Usage(ctx, e)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if strings.EqualFold(usage.Login, before) {
-			return usage, periods, nil
+			return usage, periods, models, modelsErr, nil
 		}
 		if attempt == 1 {
 			for _, result := range periods {
 				*result = periodUsage{err: errAccountChanged}
 			}
-			return usage, periods, nil
+			return usage, periods, nil, errAccountChanged, nil
 		}
 		before = usage.Login
 	}
-}
-
-func (s *Service) readPeriods(ctx context.Context, e discovery.Endpoint) map[string]*periodUsage {
-	periods := make(map[string]*periodUsage, len(upstream.Periods))
-	var wg sync.WaitGroup
-	for _, period := range upstream.Periods {
-		result := &periodUsage{}
-		periods[period] = result
-		wg.Go(func() { result.daily, result.err = s.Upstream.Daily(ctx, e, period) })
-	}
-	wg.Wait()
-	return periods
 }
 
 func newResponse(current *accountSnapshot, period string) Response {
@@ -202,6 +205,17 @@ func newResponse(current *accountSnapshot, period string) Response {
 		out.Data.UpdatedAtMS = &updatedAt
 	}
 	return out
+}
+
+func applySupportedModels(out *Response, account resolved, login string) {
+	if login == "" {
+		return
+	}
+	if account.modelsErr != nil {
+		out.Errors = append(out.Errors, failure(account.endpoint, "models", account.modelsErr))
+		return
+	}
+	out.Data.SupportedModels = slices.Clone(account.models)
 }
 
 func (current *accountSnapshot) find(login string) (resolved, bool) {
@@ -230,6 +244,7 @@ func (s *Service) Dashboard(ctx context.Context, period, login string) (Response
 		if login != "" && !strings.EqualFold(login, a.usage.Login) {
 			continue
 		}
+		applySupportedModels(&out, a, login)
 		found = true
 		if login != "" {
 			canonical := a.usage.Login
@@ -460,6 +475,7 @@ func (s *Service) persistedDashboard(ctx context.Context, current *accountSnapsh
 		if login != "" && !strings.EqualFold(login, account.usage.Login) {
 			continue
 		}
+		applySupportedModels(&out, account, login)
 		found = true
 		if login != "" {
 			canonical := account.usage.Login
@@ -495,8 +511,7 @@ func (s *Service) persistedDashboard(ctx context.Context, current *accountSnapsh
 }
 
 // Sync takes a new account snapshot and, with persistence, stores daily history for the selected accounts.
-// History is always attributed with this fresh snapshot, never with a stored one. Without persistence,
-// it reports the snapshot's token usage failures for the selected accounts.
+// It reports model failures for a selected login and token usage failures for accounts in scope.
 func (s *Service) Sync(ctx context.Context, login string) ([]discovery.Failure, bool) {
 	current, err := s.refreshAccounts(ctx)
 	if err != nil {
@@ -509,6 +524,12 @@ func (s *Service) Sync(ctx context.Context, login string) ([]discovery.Failure, 
 	for i, account := range accounts {
 		if login != "" && !strings.EqualFold(login, account.usage.Login) {
 			continue
+		}
+		if login != "" && account.modelsErr != nil {
+			value := failure(account.endpoint, "models", account.modelsErr)
+			if !slices.Contains(failures, value) {
+				failures = append(failures, value)
+			}
 		}
 		found = true
 		if s.History != nil {

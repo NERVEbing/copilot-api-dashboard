@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,19 +26,22 @@ func fixture(t *testing.T, name string) []byte {
 }
 
 func TestContractFixtures(t *testing.T) {
-	data := map[string][]byte{"/usage": fixture(t, "usage"), "/token-usage/daily": fixture(t, "daily"), "/token-usage/events": fixture(t, "events")}
-	for _, basePath := range []string{"/copilot/account-a", "/admin"} {
+	data := map[string][]byte{"/usage": fixture(t, "usage"), "/models": fixture(t, "models"), "/token-usage/daily": fixture(t, "daily"), "/token-usage/events": fixture(t, "events")}
+	for _, basePath := range []string{"", "/copilot/account-a", "/admin"} {
 		t.Run(basePath, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "GET" || r.Header.Get("x-api-key") != "test-key" {
 					t.Error("incorrect upstream request")
 				}
 				requestPath := strings.TrimPrefix(r.URL.Path, basePath)
-				if requestPath == r.URL.Path {
+				if basePath != "" && requestPath == r.URL.Path {
 					t.Errorf("missing base path in %s", r.URL.Path)
 				}
-				if requestPath != "/usage" && r.URL.Query().Get("period") != "last_30_days" {
+				if strings.HasPrefix(requestPath, "/token-usage/") && r.URL.Query().Get("period") != "last_30_days" {
 					t.Error("missing period")
+				}
+				if requestPath == "/models" && r.URL.RawQuery != "" {
+					t.Error("unexpected query on models request")
 				}
 				if requestPath == "/token-usage/events" && (r.URL.Query().Get("page") != "2" || r.URL.Query().Get("page_size") != "1") {
 					t.Error("wrong pagination")
@@ -53,6 +57,11 @@ func TestContractFixtures(t *testing.T) {
 			if err != nil || u.Login != "Account-A" || !*u.Quotas.Chat.Unlimited || *u.Quotas.PremiumInteractions.Remaining != 270 || *u.Quotas.PremiumInteractions.CreditsUsed != 30 {
 				t.Fatalf("usage: %+v %v", u, err)
 			}
+			models, err := c.Models(ctx, e)
+			want := []CatalogModel{{ID: "model-a", OwnedBy: "copilot"}, {ID: "model-b", OwnedBy: "copilot"}, {ID: "provider/model-c", OwnedBy: "provider"}}
+			if err != nil || !slices.Equal(models, want) {
+				t.Fatalf("models: %+v %v", models, err)
+			}
 			d, err := c.Daily(ctx, e, "last_30_days")
 			if err != nil || d.Totals.Tokens != 180 || d.Totals.Requests != 2 || d.Totals.NanoAIU != nil || d.Models[0].Model != "model-a" || d.Totals.Costs[0].Nanos != 123 || len(d.Days) != 1 || d.Days[0].Totals.CacheRead != 20 {
 				t.Fatalf("daily: %+v %v", d, err)
@@ -63,6 +72,79 @@ func TestContractFixtures(t *testing.T) {
 			}
 			if event := p.Items[0]; event.DurationMS == nil || *event.DurationMS != 1234.5 || event.Outcome == nil || *event.Outcome != "completed" {
 				t.Fatalf("event timing: %+v", event)
+			}
+		})
+	}
+}
+
+func TestModelsValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       []CatalogModel
+	}{
+		{name: "null", body: `null`},
+		{name: "empty object", body: `{}`},
+		{name: "wrong object", body: `{"object":"model","data":[]}`},
+		{name: "missing data", body: `{"object":"list"}`},
+		{name: "null data", body: `{"object":"list","data":null}`},
+		{name: "null item", body: `{"object":"list","data":[null]}`},
+		{name: "missing id", body: `{"object":"list","data":[{"owned_by":"provider"}]}`},
+		{name: "blank id", body: `{"object":"list","data":[{"id":" \t"}]}`},
+		{name: "untrimmed id", body: `{"object":"list","data":[{"id":"model "}]}`},
+		{name: "empty data", body: `{"object":"list","data":[]}`, want: []CatalogModel{}},
+		{
+			name: "sorted distinct IDs with first owner",
+			body: `{"object":"list","data":[{"id":"Z"},{"id":"a","owned_by":" first "},{"id":"b","owned_by":" "},{"id":"A","owned_by":"case"},{"id":"a","owned_by":"second"}]}`,
+			want: []CatalogModel{{ID: "A", OwnedBy: "case"}, {ID: "a", OwnedBy: "first"}, {ID: "b"}, {ID: "Z"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(tc.body)) }))
+			defer srv.Close()
+			c := New(time.Second, 1)
+			defer c.Close()
+			models, err := c.Models(context.Background(), discovery.Endpoint{URL: srv.URL})
+			if tc.want == nil {
+				if models != nil || err == nil || err.Error() != "invalid upstream models response" {
+					t.Fatalf("invalid models: %+v %v", models, err)
+				}
+			} else if err != nil || models == nil || !slices.Equal(models, tc.want) {
+				t.Fatalf("models: %+v %v, want %+v", models, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestModelsRequestFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		want string
+	}{
+		{"status", http.StatusForbidden, "upstream returned HTTP 403"},
+		{"malformed", http.StatusOK, "invalid upstream JSON response"},
+		{"timeout", 0, "request timed out"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timeout := time.Second
+			if tc.code == 0 {
+				timeout = 20 * time.Millisecond
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.code == 0 {
+					<-r.Context().Done()
+					return
+				}
+				w.Header().Set("Private", r.Header.Get("x-api-key"))
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte("private-response"))
+			}))
+			defer srv.Close()
+			c := New(timeout, 1)
+			defer c.Close()
+			models, err := c.Models(context.Background(), discovery.Endpoint{URL: srv.URL, APIKey: "test-key"})
+			if models != nil || err == nil || err.Error() != tc.want {
+				t.Fatalf("unsafe or wrong models error: %v, models: %+v", err, models)
 			}
 		})
 	}

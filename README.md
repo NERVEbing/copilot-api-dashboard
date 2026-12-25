@@ -1,6 +1,6 @@
 # Copilot API Dashboard
 
-A read-only usage dashboard for multiple [Copilot API](https://github.com/caozhiyuan/copilot-api) instances and accounts. View quotas, tokens, requests, costs, and cache hit rate, with daily trends, model breakdowns, and per-account request events. Account and period views can be bookmarked.
+A read-only usage dashboard for multiple [Copilot API](https://github.com/caozhiyuan/copilot-api) instances and accounts. View quotas, tokens, requests, costs, and cache hit rate, with daily trends and model breakdowns. Select an account to browse its supported models, copy model IDs, and inspect request events. Account and period views can be bookmarked.
 
 [Docker](#docker) · [Binary](#binary) · [Configuration](#configuration) · [Development](#development)
 
@@ -92,13 +92,13 @@ The file is read at startup; restart after editing it. Invalid aliases or an exp
 
 ### Data refresh
 
-The dashboard keeps an in-memory snapshot of the discovered accounts with their plans and quotas. Without persistence, the snapshot also holds token usage for every period. It takes the snapshot at startup, every `COPILOT_API_DASHBOARD_SYNC_INTERVAL`, and when you click Refresh. Page loads and filter changes are served from the snapshot instead of waiting for every Copilot API instance to query GitHub, so the data can be up to about one interval old. The update time is shown above the usage summary.
+The dashboard keeps an in-memory snapshot of the discovered accounts with their plans, quotas, and supported models. Without persistence, the snapshot also holds token usage for every period. It takes the snapshot at startup, every `COPILOT_API_DASHBOARD_SYNC_INTERVAL`, and when you click Refresh. Page loads and filter changes are served from the snapshot instead of waiting for every Copilot API instance to query GitHub, so the data can be up to about one interval old. The update time is shown above the usage summary.
 
-Copilot API reports an endpoint's active account and its instance-wide token usage through separate requests, so the dashboard confirms the account after reading usage. If a single instance balances requests across multiple Copilot accounts, token usage is still attributed to the active account reported by `/usage`, and non-active accounts on that instance are not listed separately. A snapshot keeps an endpoint's usage only if the endpoint reports the same account after the reads as it did before them: at the end of the previous snapshot or, if that snapshot has no account for the endpoint, in an extra request before the reads. If the account changed, the endpoint is read once more; if it changes again, its usage is reported as unavailable until the next snapshot. After a switch, the dashboard lists the endpoint's new account. Confirming the account adds about one GitHub round trip to Refresh.
+The dashboard reads the model catalog from `/models` and confirms the active account through `/usage` after that read and any in-memory token usage reads. An endpoint's models and usage are kept when the login matches the previous snapshot's last observation. When there is no previous observation for the endpoint, the dashboard also reads `/usage` before reading those datasets. If the login changes, the dashboard retries once. A second change makes the models and in-memory usage unavailable until the next snapshot. After a switch, the dashboard lists the endpoint's new account. Instance-wide token usage is attributed to the active account reported by `/usage`, including when an instance balances requests across multiple Copilot accounts. Confirming the account adds about one GitHub round trip to Refresh.
 
 Request events are read on each request and returned only if the endpoint still reports the selected account afterwards, which also takes one GitHub round trip. If the endpoint now serves another account, the dashboard takes a new snapshot and reads the events from wherever the account is found.
 
-Changes to the endpoint file or to containers appear in the next snapshot. A failed request stays listed as an error, and its data stays unavailable, until the next snapshot; click Refresh to retry.
+Changes to the endpoint file or to containers appear in the next snapshot. When a snapshot read fails, its data stays unavailable until the next snapshot. Model catalog errors appear in the single-account view. Click Refresh to retry.
 
 ### Usage history
 

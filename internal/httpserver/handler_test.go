@@ -124,7 +124,7 @@ func TestPersistentSyncReturnsEmptyErrorsArray(t *testing.T) {
 
 func TestHTTPVerticalSlice(t *testing.T) {
 	fixtures := map[string][]byte{}
-	for path, name := range map[string]string{"/usage": "usage", "/token-usage/daily": "daily", "/token-usage/events": "events"} {
+	for path, name := range map[string]string{"/usage": "usage", "/models": "models", "/token-usage/daily": "daily", "/token-usage/events": "events"} {
 		b, err := os.ReadFile("../upstream/testdata/" + name + ".json")
 		if err != nil {
 			t.Fatal(err)
@@ -162,7 +162,13 @@ func TestHTTPVerticalSlice(t *testing.T) {
 			t.Errorf("close dashboard response body: %v", err)
 		}
 	}()
-	var out dashboard.Response
+	var out struct {
+		Data struct {
+			dashboard.Data
+			SupportedModels json.RawMessage `json:"supported_models"`
+		} `json:"data"`
+		Errors []discovery.Failure `json:"errors"`
+	}
 	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
 		t.Fatal(err)
 	}
@@ -172,9 +178,29 @@ func TestHTTPVerticalSlice(t *testing.T) {
 	if len(out.Data.Accounts) != 1 || out.Data.Accounts[0].Login != "Account-A" || out.Data.Accounts[0].DisplayName != "Display Account" {
 		t.Fatalf("account identity and display name: %+v", out.Data.Accounts)
 	}
+	if string(out.Data.SupportedModels) != "null" {
+		t.Fatalf("all accounts supported_models: %s", out.Data.SupportedModels)
+	}
 	encoded, _ := json.Marshal(out)
 	if strings.Contains(string(encoded), "private-test-key") {
 		t.Fatal("credential leaked")
+	}
+	selected, err := http.Get(srv.URL + "/api/v1/dashboard?account=account-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := selected.Body.Close(); err != nil {
+			t.Errorf("close single account response body: %v", err)
+		}
+	}()
+	var one dashboard.Response
+	if err := json.NewDecoder(selected.Body).Decode(&one); err != nil {
+		t.Fatal(err)
+	}
+	models := one.Data.SupportedModels
+	if selected.StatusCode != 200 || len(models) != 3 || models[2] != (upstream.CatalogModel{ID: "provider/model-c", OwnedBy: "provider"}) {
+		t.Fatalf("single account models: status=%d models=%+v", selected.StatusCode, models)
 	}
 	res2, err := http.Get(srv.URL + "/api/v1/events?account=account-a&page=2&page_size=1")
 	if err != nil {

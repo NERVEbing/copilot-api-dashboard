@@ -3,22 +3,27 @@ const { readFileSync } = require("node:fs");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-const headScript = readFileSync(`${__dirname}/index.html`, "utf8").match(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/i)[1];
+const indexHTML = readFileSync(`${__dirname}/index.html`, "utf8");
+const headScript = indexHTML.match(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/i)[1];
 
-function app(baseURI = "http://localhost/", fetchImpl = () => new Promise(() => {}), storage = new Map()) {
+function app(baseURI = "http://localhost/", fetchImpl = () => new Promise(() => {}), storage = new Map(), browser = {}) {
   const elements = new Map();
   const node = (properties = {}) => {
     const listeners = new Map(), attributes = new Map();
     let innerHTML = "", innerHTMLWrites = 0;
     return Object.assign({
-      hidden: true, style: {}, offsetWidth: 190, offsetHeight: 100,
+      hidden: true, style: {}, isConnected: true, offsetWidth: 190, offsetHeight: 100,
       addEventListener(type, listener) { listeners.set(type, listener); },
       dispatch(type, event = {}) {
         const dispatched = { preventDefault() { this.defaultPrevented = true; }, pointerType: "mouse", clientX: 0, ...event };
         listeners.get(type)?.(dispatched);
         return dispatched;
       },
-      closest(selector) { return selector === "button[data-sort]" && this.dataset?.sort ? this : null; },
+      closest(selector) {
+        if (selector === "button[data-sort]" && this.dataset?.sort) return this;
+        if (selector === "button[data-copy-model]" && this.dataset?.copyModel !== undefined) return this;
+        return null;
+      },
       focus() { document.activeElement = this; },
       setAttribute(name, value) { attributes.set(name, String(value)); },
       getAttribute(name) { return attributes.get(name); },
@@ -56,9 +61,17 @@ function app(baseURI = "http://localhost/", fetchImpl = () => new Promise(() => 
     if (accountTable.contains(document.activeElement)) document.activeElement = null;
     accountTable.scrollLeft = 0;
   } });
+  const body = { children: [], append(child) { child.isConnected = true; this.children.push(child); } };
   const document = node({
     baseURI, getElementById: element, activeElement: null, documentElement: { dataset: {} },
     querySelector(selector) { return selector === '[data-table="accounts"]' ? accountTable : null; },
+    body, execCommand: browser.execCommand,
+    createElement(tagName) {
+      return node({ tagName, isConnected: false, select() { this.selected = true; this.focus(); }, remove() {
+        body.children.splice(body.children.indexOf(this), 1);
+        this.isConnected = false;
+      } });
+    },
   });
   const location = new URL(baseURI);
   const historyCalls = [];
@@ -71,6 +84,7 @@ function app(baseURI = "http://localhost/", fetchImpl = () => new Promise(() => 
     ResizeObserver: class { observe() {} },
     Option: class { constructor(text, value) { this.text = text; this.value = value; } },
     AbortController, URL, URLSearchParams, Intl,
+    navigator: browser.navigator, setTimeout: browser.setTimeout ?? setTimeout, clearTimeout: browser.clearTimeout ?? clearTimeout,
     fetch: fetchImpl,
     localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)), removeItem: (key) => storage.delete(key) },
   });
@@ -598,13 +612,13 @@ test("invalid URL periods fall back to the default without adding history", () =
   assert.deepEqual(calls, ["last_30_days"]);
 });
 
-function controllableFetch(accounts = ["account-a"]) {
+function controllableFetch(accounts = ["account-a"], models) {
   const pending = new Set(), calls = [];
   const fetch = async (url, options) => {
     const route = url.pathname.split("/").pop();
     calls.push(`${options.method} ${route} ${url.searchParams}`);
     if (pending.has(route)) return new Promise(() => {});
-    const data = route === "dashboard" ? { accounts: accounts.map((login) => ({ login })), totals: { total_tokens: 1234 } }
+    const data = route === "dashboard" ? { accounts: accounts.map((login) => ({ login })), totals: { total_tokens: 1234 }, supported_models: url.searchParams.has("account") ? models : null }
       : route === "events" ? { page: Number(url.searchParams.get("page")), total_pages: 3, total: 45, items: [{ model: `${url.searchParams.get("account")}-p${url.searchParams.get("page")}` }] } : { synced: true };
     return { ok: true, status: 200, json: async () => ({ data, errors: [] }) };
   };
@@ -675,6 +689,224 @@ test("account URLs adopt the canonical login so in-page links do not reload", as
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, []);
   assert.deepEqual(element("account").options.map((option) => option.value), ["", "account-a"]);
+});
+
+test("supported models are collapsed for a single account and hidden for all accounts", async () => {
+  assert.match(indexHTML, /id="supported-models-section"[^>]+ hidden>/);
+  assert.match(indexHTML, /id="supported-models-toggle"[^>]+aria-expanded="false" aria-controls="supported-models-body"/);
+  const { fetch } = controllableFetch(["Alice"], [{ id: "model-a" }]);
+  const { element, run } = app("http://localhost/?account=Alice", fetch);
+  await new Promise(setImmediate);
+  const toggle = element("supported-models-toggle"), body = element("supported-models-body");
+  assert.equal(element("supported-models-section").hidden, false);
+  assert.equal(element("supported-models-count").textContent, "1 model");
+  assert.equal(body.hidden, true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(toggle.textContent, "Show");
+  toggle.dispatch("click");
+  assert.equal(body.hidden, false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(toggle.textContent, "Hide");
+  toggle.dispatch("click");
+  assert.equal(body.hidden, true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  element("account").value = "";
+  element("account").dispatch("change");
+  await new Promise(setImmediate);
+  assert.equal(element("supported-models-section").hidden, true);
+  assert.equal(run("currentSupportedModels"), null);
+});
+
+test("supported models keep the open state and filter for the same account", async () => {
+  const models = [{ id: "model-a" }, { id: "model-b" }];
+  const { fetch } = controllableFetch(["Alice"], models);
+  const { element, location, popstate } = app("http://localhost/?account=Alice", fetch);
+  await new Promise(setImmediate);
+  element("supported-models-toggle").dispatch("click");
+  const filter = element("supported-models-filter");
+  filter.value = "MoDeL-A";
+  filter.dispatch("input");
+  const assertPreserved = () => {
+    assert.equal(element("supported-models-body").hidden, false);
+    assert.equal(filter.value, "MoDeL-A");
+    assert.equal(element("supported-models-count").textContent, "2 models");
+    assert.equal(element("supported-models-match").textContent, "Showing 1 of 2");
+    assert.doesNotMatch(element("supported-models").innerHTML, /model-b/);
+  };
+  element("period").value = "today";
+  element("period").dispatch("change");
+  await new Promise(setImmediate);
+  assertPreserved();
+  element("controls").dispatch("submit");
+  await new Promise(setImmediate);
+  assertPreserved();
+  location.search = "?account=ALICE&period=lifetime";
+  popstate();
+  await new Promise(setImmediate);
+  assert.equal(location.search, "?account=Alice&period=lifetime");
+  assertPreserved();
+});
+
+test("supported models reset the open state and filter when navigation changes the account", async () => {
+  const { fetch } = controllableFetch(["Alice", "Bob"], [{ id: "model-a" }, { id: "model-b" }]);
+  const { element, location, popstate } = app("http://localhost/?account=Alice", fetch);
+  await new Promise(setImmediate);
+  const filter = element("supported-models-filter"), toggle = element("supported-models-toggle");
+  const openAndFilter = () => {
+    toggle.dispatch("click");
+    filter.value = "model-a";
+    filter.dispatch("input");
+    assert.equal(element("supported-models-body").hidden, false);
+    assert.equal(element("supported-models-match").textContent, "Showing 1 of 2");
+  };
+  const assertReset = () => {
+    assert.equal(element("supported-models-body").hidden, true);
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(filter.value, "");
+    assert.equal(element("supported-models-match").textContent, "");
+    assert.match(element("supported-models").innerHTML, /model-b/);
+  };
+  openAndFilter();
+  element("account").value = "Bob";
+  element("account").dispatch("change");
+  await new Promise(setImmediate);
+  assertReset();
+  openAndFilter();
+  location.search = "?account=Alice";
+  popstate();
+  await new Promise(setImmediate);
+  assertReset();
+});
+
+test("supported models filter by ID and actual owner and group by the full catalog", () => {
+  const { run, element } = app();
+  run(`renderSupportedModels([
+    { id: 'unlabeled', owned_by: ' ' }, { id: 'vendor/four', owned_by: 'Zeta' },
+    { id: 'vendor/three', owned_by: 'Other' }, { id: 'alpha-two', owned_by: ' alpha ' },
+  ])`);
+  const html = () => element("supported-models").innerHTML;
+  const headings = () => [...html().matchAll(/<h3 class="model-group-title">([^<]+)<\/h3>/g)].map((match) => match[1]);
+  assert.deepEqual(headings(), ["alpha", "Other", "Zeta", "Other"]);
+  assert.ok(html().indexOf("vendor/three") < html().indexOf("vendor/four"));
+  assert.ok(html().indexOf("vendor/four") < html().indexOf("unlabeled"));
+  const filter = element("supported-models-filter");
+  filter.value = "  OtHeR  ";
+  filter.dispatch("input");
+  assert.deepEqual(headings(), ["Other"]);
+  assert.match(html(), /vendor\/three/);
+  assert.doesNotMatch(html(), /unlabeled/);
+  assert.equal(element("supported-models-match").textContent, "Showing 1 of 4");
+  filter.value = "VENDOR/FOUR";
+  filter.dispatch("input");
+  assert.deepEqual(headings(), ["Zeta"]);
+  assert.match(html(), /vendor\/four/);
+  filter.value = "missing";
+  filter.dispatch("input");
+  assert.equal(element("supported-models-match").textContent, "Showing 0 of 4");
+  assert.match(html(), /No models match the current filter\./);
+});
+
+test("supported models show a flat grid for one owner and escape text and copy attributes", () => {
+  const { run, element } = app();
+  const id = `provider/<tag a="x">&'`;
+  const escaped = "provider/&lt;tag a=&quot;x&quot;&gt;&amp;&#39;";
+  const html = () => element("supported-models").innerHTML;
+  run(`renderSupportedModels(${JSON.stringify([{ id, owned_by: "vendor" }, { id: "model-b", owned_by: "vendor" }])})`);
+  assert.match(html(), /^<div class="model-grid">/);
+  assert.doesNotMatch(html(), /model-group/);
+  assert.ok(html().includes(`<code>${escaped}</code>`));
+  assert.ok(html().includes(`data-copy-model="${escaped}" aria-label="Copy ${escaped}"`));
+  run(`renderSupportedModels(${JSON.stringify([{ id, owned_by: '<tag "owner">' }, { id: "model-b" }])})`);
+  assert.ok(html().includes("&lt;tag &quot;owner&quot;&gt;</h3>"));
+  assert.doesNotMatch(html(), /<tag/);
+});
+
+test("supported models distinguish an unavailable catalog from an empty one", () => {
+  const { run, element } = app();
+  const count = element("supported-models-count"), match = element("supported-models-match");
+  const toolbar = element("supported-models-toolbar"), list = element("supported-models");
+  run(`state.supportedModelsQuery = "model"; renderSupportedModels([{ id: "model-a" }])`);
+  assert.equal(toolbar.hidden, false);
+  assert.equal(match.textContent, "Showing 1 of 1");
+  for (const unavailable of ["null", "undefined"]) {
+    run(`renderSupportedModels(${unavailable})`);
+    assert.equal(count.textContent, "Unavailable");
+    assert.equal(toolbar.hidden, true);
+    assert.equal(match.textContent, "");
+    assert.match(list.innerHTML, /Supported models unavailable\./);
+  }
+  run("renderSupportedModels([])");
+  assert.equal(count.textContent, "0 models");
+  assert.equal(toolbar.hidden, true);
+  assert.equal(match.textContent, "");
+  assert.match(list.innerHTML, /No supported models reported for this account\./);
+});
+
+function modelCopyHarness(browser) {
+  const timers = new Map();
+  let nextTimer = 0;
+  const { element, document } = app(undefined, undefined, undefined, {
+    ...browser,
+    setTimeout(callback, delay) {
+      assert.equal(delay, 1500);
+      timers.set(++nextTimer, callback);
+      return nextTimer;
+    },
+    clearTimeout(timer) { timers.delete(timer); },
+  });
+  const button = element("test-copy-button");
+  button.dataset = { copyModel: "provider/model-a" };
+  button.textContent = "Copy";
+  return { button, document, timers, element, click: () => element("content").dispatch("click", { target: button }) };
+}
+
+test("copying a supported model announces success, resets the timer, and skips disconnected buttons", async () => {
+  const copied = [];
+  const { button, click, element, timers } = modelCopyHarness({ navigator: { clipboard: { async writeText(id) { copied.push(id); } } } });
+  click();
+  await new Promise(setImmediate);
+  assert.equal(button.textContent, "Copied");
+  assert.equal(element("announcement").textContent, "Copied provider/model-a.");
+  assert.deepEqual([...timers.keys()], [1]);
+  click();
+  await new Promise(setImmediate);
+  assert.deepEqual(copied, ["provider/model-a", "provider/model-a"]);
+  assert.deepEqual([...timers.keys()], [2]);
+  timers.get(2)();
+  assert.equal(button.textContent, "Copy");
+  click();
+  await new Promise(setImmediate);
+  button.isConnected = false;
+  timers.get(3)();
+  assert.equal(button.textContent, "Copied");
+});
+
+test("copy fallback runs when clipboard access is missing or rejected and restores focus", async () => {
+  for (const mode of ["missing", "rejected", "failed", "threw"]) {
+    const navigator = mode === "missing" ? undefined : { clipboard: { async writeText() { throw new Error("denied"); } } };
+    const commands = [];
+    const { button, click, document, element, timers } = modelCopyHarness({ navigator, execCommand(command) {
+      commands.push([command, document.body.children[0]]);
+      if (mode === "threw") throw new Error("copy unavailable");
+      return mode !== "failed";
+    } });
+    click();
+    await new Promise(setImmediate);
+    assert.equal(commands.length, 1);
+    const [[command, textarea]] = commands;
+    assert.equal(command, "copy");
+    assert.equal(textarea.tagName, "textarea");
+    assert.equal(textarea.readOnly, true);
+    assert.equal(textarea.value, "provider/model-a");
+    assert.equal(textarea.selected, true);
+    assert.equal(document.body.children.length, 0);
+    assert.equal(document.activeElement, button);
+    const failed = mode === "failed" || mode === "threw";
+    assert.equal(button.textContent, failed ? "Failed" : "Copied");
+    assert.equal(element("announcement").textContent, `${failed ? "Could not copy" : "Copied"} provider/model-a.`);
+    timers.get(1)();
+    assert.equal(button.textContent, "Copy");
+  }
 });
 
 test("quota cards lead with premium interactions, omit bars for unlimited quotas, and warn from 90%", () => {

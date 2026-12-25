@@ -31,6 +31,16 @@ type Usage struct {
 	Quotas    *Quotas `json:"quota_snapshots"`
 }
 
+type CatalogModel struct {
+	ID      string `json:"id"`
+	OwnedBy string `json:"owned_by,omitempty"`
+}
+
+type ModelCatalog struct {
+	Object string         `json:"object"`
+	Data   []CatalogModel `json:"data"`
+}
+
 type Cost struct {
 	Amount   float64 `json:"amount"`
 	Currency string  `json:"currency"`

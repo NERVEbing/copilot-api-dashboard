@@ -1,0 +1,9 @@
+{
+  "object": "list",
+  "data": [
+    {"id": "provider/model-c", "object": "model", "owned_by": "provider", "display_name": "Provider Model C", "created": 0},
+    {"id": "model-a", "object": "model", "owned_by": "copilot", "display_name": "Model A", "created": 0},
+    {"id": "model-b", "object": "model", "owned_by": "copilot", "display_name": "Model B", "created": 0}
+  ],
+  "has_more": false
+}

@@ -39,6 +39,23 @@
       <section aria-labelledby="summary-title"><div class="section-header"><h2 id="summary-title">Usage summary</h2><span class="muted" id="updated"></span></div><div id="metrics" class="metrics"><p class="empty">Loading usage…</p></div></section>
       <section id="trend-section" class="panel" aria-labelledby="trend-title"><div class="panel-header"><h2 id="trend-title">Daily usage</h2><span class="muted">Total tokens</span></div><div id="trend"><p class="empty">Loading daily usage…</p></div></section>
       <section class="panel" aria-labelledby="models-title"><div class="panel-header"><h2 id="models-title">Model breakdown</h2></div><div id="models"><p class="empty">Loading models…</p></div></section>
+      <section id="supported-models-section" class="panel" aria-labelledby="supported-models-title" hidden>
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <h2 id="supported-models-title">Supported models</h2>
+            <span class="muted" id="supported-models-count"></span>
+          </div>
+          <button type="button" id="supported-models-toggle" class="panel-toggle" aria-expanded="false" aria-controls="supported-models-body">Show</button>
+        </div>
+        <div id="supported-models-body" hidden>
+          <div id="supported-models-toolbar" class="models-toolbar" hidden>
+            <label class="sr-only" for="supported-models-filter">Filter supported models</label>
+            <input type="search" id="supported-models-filter" placeholder="Filter models…" autocomplete="off" spellcheck="false">
+            <span class="muted" id="supported-models-match"></span>
+          </div>
+          <div id="supported-models"></div>
+        </div>
+      </section>
       <section id="accounts-section" class="panel" aria-labelledby="accounts-title"><div class="panel-header"><h2 id="accounts-title">Accounts</h2></div><div id="accounts"><p class="empty">Loading accounts…</p></div></section>
     </div>
     <section id="events-section" class="panel" aria-labelledby="events-title" hidden>

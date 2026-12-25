@@ -25,6 +25,15 @@ fields are ignored. Missing or null timing remains unavailable, rather than zero
 Unknown upstream fields are ignored; missing account identity or required dataset
 structure is rejected.
 
+The synthetic `/models` fixture follows caozhiyuan/copilot-api release `v2.11.5`,
+commit `8c5cea25a958317f87c1d6889d795d3842326ac3`, inspected on 2026-12-25.
+It covers the list response shared by `/models` and `/admin/models`.
+
+- `src/server.ts`
+- `src/routes/models/route.ts`
+- `src/routes/models/default-models.ts`
+- `src/routes/models/model-discovery.ts`
+
 Quota calculations follow Microsoft VS Code's `getQuotaUsage` at commit
 `3ac0f0563e382d8e3480c787d04a2d05afca6746`, inspected on 2026-10-26, in
 `src/vs/workbench/services/chat/common/chatEntitlementService.ts`. The client

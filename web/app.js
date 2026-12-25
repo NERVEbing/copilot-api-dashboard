@@ -15,13 +15,16 @@ const timeZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
 const themeKey = "copilot-api-dashboard:theme";
 const themeNames = { auto: "Auto", light: "Light", dark: "Dark" };
 const themes = Object.keys(themeNames);
-const state = { account: "", period: defaultPeriod, page: 1, totalPages: 1, dashboardErrors: [], eventErrors: [], showAccountNames: false };
+const state = { account: "", period: defaultPeriod, page: 1, totalPages: 1, dashboardErrors: [], eventErrors: [], showAccountNames: false, supportedModelsOpen: false, supportedModelsQuery: "" };
 let dashboardController;
 let eventsController;
 let refreshID = 0;
 let chartDays = null;
 let hasAccountAliases = false;
 let shownEvents = "";
+let currentSupportedModels = null;
+let lastSupportedModelsAccount = "";
+const copyTimers = new WeakMap();
 const tableViews = new Map();
 const sorts = { accounts: { column: 3, direction: -1 }, models: { column: 6, direction: -1 }, days: { column: 0, direction: 1 } };
 
@@ -315,6 +318,98 @@ function renderModels(models) {
     (m) => `<tr><td class="text-cell">${escapeHTML(m.model)}</td>${[m.input_tokens, m.output_tokens, m.cache_read_input_tokens, m.cache_creation_input_tokens].map((v) => `<td class="number">${tokens(v)}</td>`).join("")}<td class="number">${cacheHitRateText(m)}</td><td class="number">${tokens(m.total_tokens)}</td><td class="number">${number(m.request_count)}</td><td class="number">${money(m.costs)}</td></tr>`, (m) => m.costs);
 }
 
+function updateSupportedModelsToggle() {
+  const button = $("supported-models-toggle");
+  button.setAttribute("aria-expanded", String(state.supportedModelsOpen));
+  button.textContent = state.supportedModelsOpen ? "Hide" : "Show";
+  $("supported-models-body").hidden = !state.supportedModelsOpen;
+}
+
+function renderSupportedModels(models) {
+  currentSupportedModels = Array.isArray(models) ? models : null;
+  updateSupportedModelsToggle();
+  const count = $("supported-models-count"), toolbar = $("supported-models-toolbar");
+  const match = $("supported-models-match"), list = $("supported-models");
+  if (!currentSupportedModels) {
+    count.textContent = "Unavailable";
+    toolbar.hidden = true;
+    match.textContent = "";
+    list.innerHTML = empty("Supported models unavailable.");
+    return;
+  }
+  count.textContent = `${number(models.length)} ${models.length === 1 ? "model" : "models"}`;
+  if (models.length === 0) {
+    toolbar.hidden = true;
+    match.textContent = "";
+    list.innerHTML = empty("No supported models reported for this account.");
+    return;
+  }
+  toolbar.hidden = false;
+  const ownerOf = (m) => (m?.owned_by ?? "").trim();
+  const q = state.supportedModelsQuery.trim().toLowerCase();
+  const filtered = models.filter((m) => m.id.toLowerCase().includes(q) || ownerOf(m).toLowerCase().includes(q));
+  match.textContent = q ? `Showing ${number(filtered.length)} of ${number(models.length)}` : "";
+  if (filtered.length === 0) {
+    list.innerHTML = empty("No models match the current filter.");
+    return;
+  }
+  const grid = (items) => `<div class="model-grid">${items.map((m) => {
+    const id = escapeHTML(m.id);
+    return `<div class="model-card"><code>${id}</code><button type="button" class="copy-model" data-copy-model="${id}" aria-label="Copy ${id}">Copy</button></div>`;
+  }).join("")}</div>`;
+  const allOwners = new Set(models.map(ownerOf));
+  if (allOwners.size < 2) {
+    list.innerHTML = grid(filtered);
+    return;
+  }
+  const groups = new Map();
+  for (const model of filtered) {
+    const owner = ownerOf(model);
+    if (!groups.has(owner)) groups.set(owner, []);
+    groups.get(owner).push(model);
+  }
+  const owners = [...groups.keys()].filter(Boolean).sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }));
+  if (groups.has("")) owners.push("");
+  list.innerHTML = owners.map((owner) => `<div class="model-group"><h3 class="model-group-title">${escapeHTML(owner || "Other")}</h3>${grid(groups.get(owner))}</div>`).join("");
+}
+
+async function copyModel(button) {
+  const id = button.dataset.copyModel;
+  let ok = false;
+  const clipboard = globalThis.navigator?.clipboard;
+  try {
+    if (clipboard?.writeText) {
+      await clipboard.writeText(id);
+      ok = true;
+    }
+  } catch {
+    // Use the selection-based fallback when clipboard access is denied.
+  }
+  if (!ok) {
+    const textarea = document.createElement("textarea");
+    textarea.readOnly = true;
+    textarea.value = id;
+    textarea.style.cssText = "position: fixed; top: 0; left: 0; opacity: 0; pointer-events: none;";
+    document.body.append(textarea);
+    textarea.select();
+    try {
+      ok = Boolean(document.execCommand?.("copy"));
+    } catch {
+      ok = false;
+    } finally {
+      textarea.remove();
+      button.focus?.({ preventScroll: true });
+    }
+  }
+  clearTimeout(copyTimers.get(button));
+  button.textContent = ok ? "Copied" : "Failed";
+  $("announcement").textContent = ok ? `Copied ${id}.` : `Could not copy ${id}.`;
+  copyTimers.set(button, setTimeout(() => {
+    if (button.isConnected) button.textContent = "Copy";
+    copyTimers.delete(button);
+  }, 1500));
+}
+
 function renderAccounts(accounts) {
   hasAccountAliases = accounts.some((a) => a.display_name);
   if (!accounts.length) {
@@ -357,6 +452,13 @@ function updatedText(updatedAt) {
 function renderDashboard(data) {
   const accounts = data?.accounts ?? [];
   updateAccounts(accounts);
+  const normalizedAccount = state.account.toLowerCase();
+  if (normalizedAccount !== lastSupportedModelsAccount) {
+    lastSupportedModelsAccount = normalizedAccount;
+    state.supportedModelsOpen = false;
+    state.supportedModelsQuery = "";
+    $("supported-models-filter").value = "";
+  }
   const account = accounts.find((a) => a.login === state.account);
   $("identity").hidden = !state.account;
   $("quotas").hidden = !state.account;
@@ -367,6 +469,9 @@ function renderDashboard(data) {
   renderMetrics(data?.totals);
   renderTrend(data?.days);
   renderModels(data?.by_model);
+  $("supported-models-section").hidden = !state.account;
+  if (state.account) renderSupportedModels(data?.supported_models);
+  else currentSupportedModels = null;
   renderAccounts(accounts);
   return Boolean(account);
 }
@@ -569,6 +674,14 @@ $("controls").addEventListener("submit", (event) => {
 });
 $("account").addEventListener("change", () => selectFilters($("account").value, state.period));
 $("period").addEventListener("change", () => selectFilters(state.account, $("period").value));
+$("supported-models-toggle").addEventListener("click", () => {
+  state.supportedModelsOpen = !state.supportedModelsOpen;
+  updateSupportedModelsToggle();
+});
+$("supported-models-filter").addEventListener("input", () => {
+  state.supportedModelsQuery = $("supported-models-filter").value;
+  renderSupportedModels(currentSupportedModels);
+});
 labelTheme(currentTheme());
 $("theme").addEventListener("click", () => setTheme(nextTheme(currentTheme())));
 window.addEventListener("popstate", () => {
@@ -589,6 +702,11 @@ document.addEventListener("keydown", (event) => {
   $("announcement").textContent = state.showAccountNames ? "Account display names shown." : "Account logins shown.";
 });
 $("content").addEventListener("click", (event) => {
+  const copy = event.target.closest("button[data-copy-model]");
+  if (copy) {
+    void copyModel(copy);
+    return;
+  }
   const button = event.target.closest("button[data-sort]");
   if (!button || button.disabled) return;
   const id = button.dataset.sort, column = Number(button.dataset.column), sort = sorts[id];

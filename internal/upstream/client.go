@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -83,6 +85,35 @@ func (c *Client) Usage(ctx context.Context, e discovery.Endpoint) (*Usage, error
 		return nil, errors.New("upstream usage has no valid login")
 	}
 	return v, nil
+}
+
+func (c *Client) Models(ctx context.Context, e discovery.Endpoint) ([]CatalogModel, error) {
+	var v *ModelCatalog
+	if err := c.get(ctx, e, "models", nil, &v); err != nil {
+		return nil, err
+	}
+	if v == nil || v.Object != "list" || v.Data == nil {
+		return nil, errors.New("invalid upstream models response")
+	}
+	out := make([]CatalogModel, 0, len(v.Data))
+	seen := make(map[string]bool, len(v.Data))
+	for _, m := range v.Data {
+		if id := strings.TrimSpace(m.ID); id == "" || id != m.ID {
+			return nil, errors.New("invalid upstream models response")
+		}
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			m.OwnedBy = strings.TrimSpace(m.OwnedBy)
+			out = append(out, m)
+		}
+	}
+	slices.SortFunc(out, func(a, b CatalogModel) int {
+		if order := cmp.Compare(strings.ToLower(a.ID), strings.ToLower(b.ID)); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return out, nil
 }
 
 func validSummary(v *Summary, period string) bool {

@@ -3,6 +3,7 @@ package dashboard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -32,6 +33,7 @@ func (f discoveryFunc) Discover(ctx context.Context) ([]discovery.Endpoint, []di
 type memoryHistory struct {
 	days        []upstream.Day
 	hasSnapshot bool
+	loadErr     error
 	saveCalls   int
 	loadCalls   int
 	period      string
@@ -77,13 +79,21 @@ func (h *memoryHistory) LoadDaily(_ context.Context, _, _, login, period string,
 	h.loadCalls++
 	h.period = period
 	h.login = login
-	return h.days, h.hasSnapshot, nil
+	return h.days, h.hasSnapshot, h.loadErr
 }
 
 type target struct {
 	endpoint discovery.Endpoint
 	mu       sync.Mutex
 	calls    map[string]int
+}
+
+func writeModelCatalog(w http.ResponseWriter, ids ...string) {
+	models := make([]upstream.CatalogModel, 0, len(ids))
+	for _, id := range ids {
+		models = append(models, upstream.CatalogModel{ID: id, OwnedBy: "test-provider"})
+	}
+	_ = json.NewEncoder(w).Encode(upstream.ModelCatalog{Object: "list", Data: models})
 }
 
 func testTarget(t *testing.T, login string, tokens int64, fail string) *target {
@@ -103,6 +113,8 @@ func testTarget(t *testing.T, login string, tokens int64, fail string) *target {
 		switch r.URL.Path {
 		case "/usage":
 			_ = json.NewEncoder(w).Encode(upstream.Usage{Login: login})
+		case "/models":
+			writeModelCatalog(w, login)
 		case "/token-usage/daily":
 			_ = json.NewEncoder(w).Encode(upstream.Daily{Summary: summary, Days: []upstream.Day{{Date: "2026-09-08", Totals: &totals, Models: summary.Models}}})
 		case "/token-usage/events":
@@ -210,6 +222,10 @@ func TestDuplicateAccountWinner(t *testing.T) {
 	if len(out.Data.Accounts) != 1 || out.Data.Totals.Tokens != 200 || len(out.Errors) != 0 {
 		t.Fatal("YAML winner not selected")
 	}
+	selected, _ := s.Dashboard(context.Background(), "today", "alice")
+	if len(selected.Data.SupportedModels) != 1 || selected.Data.SupportedModels[0].ID != "ALICE" {
+		t.Fatalf("models did not come from the YAML winner: %+v", selected.Data.SupportedModels)
+	}
 	a.endpoint.Source = "yaml"
 	s = serviceFor(t, a, b)
 	out, _ = s.Dashboard(context.Background(), "today", "")
@@ -219,6 +235,77 @@ func TestDuplicateAccountWinner(t *testing.T) {
 	}
 	if out.Data.Totals.Tokens != want {
 		t.Fatal("URL ordering ignored")
+	}
+}
+
+func TestSupportedModelsForSelectedAccount(t *testing.T) {
+	for _, mode := range []string{"live", "persistent"} {
+		t.Run(mode, func(t *testing.T) {
+			a, b := testTarget(t, "Alice", 100, ""), testTarget(t, "Bob", 200, "")
+			s := serviceFor(t, a, b)
+			if mode == "persistent" {
+				s.History = &memoryHistory{hasSnapshot: true}
+			}
+			ctx := context.Background()
+			all, found := s.Dashboard(ctx, "today", "")
+			if !found || len(all.Data.Accounts) != 2 || all.Data.SupportedModels != nil || len(all.Errors) != 0 {
+				t.Fatalf("all accounts: %+v", all)
+			}
+			want := []upstream.CatalogModel{{ID: "Bob", OwnedBy: "test-provider"}}
+			one, found := s.Dashboard(ctx, "lifetime", "bOb")
+			if !found || !slices.Equal(one.Data.SupportedModels, want) || len(one.Errors) != 0 {
+				t.Fatalf("single account: %+v", one)
+			}
+			one.Data.SupportedModels[0].ID = "changed"
+			one, _ = s.Dashboard(ctx, "today", "Bob")
+			if !slices.Equal(one.Data.SupportedModels, want) {
+				t.Fatalf("response mutated the snapshot: %+v", one.Data.SupportedModels)
+			}
+		})
+	}
+}
+
+func TestSupportedModelsFailureIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		history        *memoryHistory
+		persistenceErr string
+	}{
+		{name: "live"},
+		{name: "persistent", history: &memoryHistory{hasSnapshot: true}},
+		{name: "missing history", history: &memoryHistory{}, persistenceErr: "usage has not been synchronized"},
+		{name: "unreadable history", history: &memoryHistory{loadErr: errors.New("history unavailable")}, persistenceErr: "history unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testTarget(t, "Alice", 100, "/models")
+			s := serviceFor(t, a)
+			if tc.history != nil {
+				s.History = tc.history
+			}
+			ctx := context.Background()
+			modelsErr := discovery.Failure{Target: "Alice", Operation: "models", Message: "upstream returned HTTP 503"}
+			allErrors := []discovery.Failure{}
+			oneErrors := []discovery.Failure{modelsErr}
+			if tc.persistenceErr != "" {
+				value := discovery.Failure{Target: "Alice", Operation: "persistence", Message: tc.persistenceErr}
+				allErrors = append(allErrors, value)
+				oneErrors = append(oneErrors, value)
+			}
+			all, found := s.Dashboard(ctx, "today", "")
+			if !found || all.Data.SupportedModels != nil || !slices.Equal(all.Errors, allErrors) {
+				t.Fatalf("all accounts: %+v", all)
+			}
+			one, found := s.Dashboard(ctx, "today", "alice")
+			if !found || one.Data.SupportedModels != nil || (one.Data.Totals == nil) != (tc.persistenceErr != "") || !slices.Equal(one.Errors, oneErrors) {
+				t.Fatalf("single account: %+v", one)
+			}
+			if failures, found := s.Sync(ctx, ""); !found || len(failures) != 0 {
+				t.Fatalf("all accounts sync: %+v", failures)
+			}
+			if failures, found := s.Sync(ctx, "alice"); !found || !slices.Equal(failures, []discovery.Failure{modelsErr}) {
+				t.Fatalf("single account sync: %+v", failures)
+			}
+		})
 	}
 }
 
@@ -343,6 +430,8 @@ func TestSuccessfulEmptyAndFailedRefresh(t *testing.T) {
 		switch r.URL.Path {
 		case "/usage":
 			_ = json.NewEncoder(w).Encode(upstream.Usage{Login: "empty"})
+		case "/models":
+			writeModelCatalog(w)
 		case "/token-usage/daily":
 			_ = json.NewEncoder(w).Encode(upstream.Daily{Summary: upstream.Summary{Period: "today", Totals: &upstream.Totals{Costs: []upstream.Cost{}}, Models: []upstream.Model{}}, Days: []upstream.Day{}})
 		}
@@ -355,6 +444,10 @@ func TestSuccessfulEmptyAndFailedRefresh(t *testing.T) {
 	if out.Data.Totals == nil || out.Data.Totals.Tokens != 0 || out.Data.Models == nil || len(out.Data.Models) != 0 || out.Data.Days == nil || len(out.Data.Days) != 0 {
 		t.Fatalf("empty successful datasets: %+v", out)
 	}
+	one, found := s.Dashboard(context.Background(), "today", "empty")
+	if !found || one.Data.SupportedModels == nil || len(one.Data.SupportedModels) != 0 || len(one.Errors) != 0 {
+		t.Fatalf("empty model catalog: %+v", one)
+	}
 	fail.Store(true)
 	if failures, _ := s.Sync(context.Background(), ""); len(failures) != 1 {
 		t.Fatalf("failed refresh: %+v", failures)
@@ -366,12 +459,10 @@ func TestSuccessfulEmptyAndFailedRefresh(t *testing.T) {
 }
 
 func TestRequestsShareAccountSnapshotUntilSync(t *testing.T) {
-	// Calls of /usage and /token-usage/daily after the first round, after events, and after a sync.
-	// Without persistence the first round confirms the login before and after its reads; later rounds
-	// start from the login confirmed last. With persistence the sync confirms the login after its read.
-	want := map[string][3][2]int{
-		"live":       {{2, 6}, {3, 6}, {4, 12}},
-		"persistent": {{1, 0}, {2, 0}, {4, 1}},
+	// Calls to /usage, /token-usage/daily, and /models after the first round, after events, and after sync.
+	want := map[string][3][3]int{
+		"live":       {{2, 6, 1}, {3, 6, 1}, {4, 12, 2}},
+		"persistent": {{2, 0, 1}, {3, 0, 1}, {5, 1, 2}},
 	}
 	for _, mode := range []string{"live", "persistent"} {
 		t.Run(mode, func(t *testing.T) {
@@ -383,7 +474,7 @@ func TestRequestsShareAccountSnapshotUntilSync(t *testing.T) {
 			var now atomic.Int64
 			now.Store(time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC).UnixMilli())
 			s.Now = func() time.Time { return time.UnixMilli(now.Load()) }
-			calls := func() [2]int { return [2]int{a.count("/usage"), a.count("/token-usage/daily")} }
+			calls := func() [3]int { return [3]int{a.count("/usage"), a.count("/token-usage/daily"), a.count("/models")} }
 			first, _ := s.Dashboard(context.Background(), "today", "")
 			one, found := s.Dashboard(context.Background(), "lifetime", "alice")
 			if got := calls(); !found || got != want[mode][0] || first.Data.UpdatedAtMS == nil || *first.Data.UpdatedAtMS != now.Load() || one.Data.UpdatedAtMS == nil || *one.Data.UpdatedAtMS != now.Load() {
@@ -418,6 +509,8 @@ func TestCanceledRequestDoesNotCancelOrReplaceSharedSnapshot(t *testing.T) {
 				<-release
 			}
 			_ = json.NewEncoder(w).Encode(upstream.Usage{Login: "Alice"})
+		case "/models":
+			writeModelCatalog(w)
 		case "/token-usage/daily":
 			_ = json.NewEncoder(w).Encode(upstream.Daily{Summary: upstream.Summary{Period: "today", Totals: &upstream.Totals{Costs: []upstream.Cost{}}, Models: []upstream.Model{}}, Days: []upstream.Day{}})
 		}
@@ -468,7 +561,7 @@ func TestCanceledRequestDoesNotCancelOrReplaceSharedSnapshot(t *testing.T) {
 	}
 }
 
-// accountEndpoint serves usage that belongs to whichever account login holds when a request arrives.
+// accountEndpoint serves data that belongs to whichever account login holds when a request arrives.
 // onUsage, when set, runs before /usage responds; returning false fails the request.
 func accountEndpoint(t *testing.T, name string, login *atomic.Value, onUsage func() bool) discovery.Endpoint {
 	t.Helper()
@@ -485,6 +578,8 @@ func accountEndpoint(t *testing.T, name string, login *atomic.Value, onUsage fun
 				return
 			}
 			_ = json.NewEncoder(w).Encode(upstream.Usage{Login: current})
+		case "/models":
+			writeModelCatalog(w, current)
 		case "/token-usage/daily":
 			_ = json.NewEncoder(w).Encode(upstream.Daily{Summary: summary, Days: []upstream.Day{}})
 		case "/token-usage/events":
@@ -623,6 +718,8 @@ func TestAccountChangeDuringReadsIsNotAttributed(t *testing.T) {
 				switch r.URL.Path {
 				case "/usage":
 					_ = json.NewEncoder(w).Encode(upstream.Usage{Login: login.Load().(string)})
+				case "/models":
+					writeModelCatalog(w)
 				case "/token-usage/daily":
 					tokens := map[string]int64{"Alice": 100, "Bob": 200, "Carol": 300}[login.Load().(string)]
 					totals := upstream.Totals{Tokens: tokens, Costs: []upstream.Cost{}}
@@ -660,6 +757,54 @@ func TestAccountChangeDuringReadsIsNotAttributed(t *testing.T) {
 	}
 }
 
+func TestSupportedModelsAccountChanges(t *testing.T) {
+	for _, mode := range []string{"live", "persistent"} {
+		for _, tc := range []struct {
+			name      string
+			logins    []string
+			wantError bool
+		}{
+			{name: "once", logins: []string{"Alice", "Bob", "Bob"}},
+			{name: "twice", logins: []string{"Alice", "Bob", "Carol"}, wantError: true},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				var modelReads atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/usage":
+						i := min(int(modelReads.Load()), len(tc.logins)-1)
+						_ = json.NewEncoder(w).Encode(upstream.Usage{Login: tc.logins[i]})
+					case "/models":
+						i := int(modelReads.Add(1)) - 1
+						writeModelCatalog(w, tc.logins[min(i, len(tc.logins)-1)])
+					case "/token-usage/daily":
+						summary := upstream.Summary{Period: r.URL.Query().Get("period"), Totals: &upstream.Totals{Costs: []upstream.Cost{}}, Models: []upstream.Model{}}
+						_ = json.NewEncoder(w).Encode(upstream.Daily{Summary: summary, Days: []upstream.Day{}})
+					}
+				}))
+				t.Cleanup(srv.Close)
+				s := serviceFor(t, &target{endpoint: discovery.Endpoint{Name: "e", URL: srv.URL, Source: "yaml"}})
+				if mode == "persistent" {
+					s.History = &memoryHistory{hasSnapshot: true}
+				}
+				login := tc.logins[len(tc.logins)-1]
+				out, found := s.Dashboard(context.Background(), "today", login)
+				if !found || modelReads.Load() != 2 || len(out.Data.Accounts) != 1 || out.Data.Accounts[0].Login != login {
+					t.Fatalf("account was not confirmed with one retry: reads=%d response=%+v", modelReads.Load(), out)
+				}
+				if tc.wantError {
+					want := discovery.Failure{Target: "e", Operation: "models", Message: errAccountChanged.Error()}
+					if out.Data.SupportedModels != nil || !slices.Contains(out.Errors, want) {
+						t.Fatalf("catalog read across two account changes was kept: %+v", out)
+					}
+				} else if len(out.Errors) != 0 || len(out.Data.SupportedModels) != 1 || out.Data.SupportedModels[0].ID != login {
+					t.Fatalf("retry did not return the new account's models: %+v", out)
+				}
+			})
+		}
+	}
+}
+
 func TestSyncReportsTokenUsageFailuresOfSelectedAccounts(t *testing.T) {
 	a, b := testTarget(t, "Alice", 100, "/token-usage/daily"), testTarget(t, "Bob", 200, "")
 	s := serviceFor(t, a, b)
@@ -680,6 +825,8 @@ func TestHistoryIsNotSavedWhenAccountChangesDuringRead(t *testing.T) {
 		switch r.URL.Path {
 		case "/usage":
 			_ = json.NewEncoder(w).Encode(upstream.Usage{Login: login.Load().(string)})
+		case "/models":
+			writeModelCatalog(w)
 		case "/token-usage/daily":
 			totals := upstream.Totals{Tokens: 100, Costs: []upstream.Cost{}}
 			_ = json.NewEncoder(w).Encode(upstream.Daily{Summary: upstream.Summary{Period: "lifetime", Totals: &totals, Models: []upstream.Model{}}, Days: []upstream.Day{}})
@@ -711,6 +858,8 @@ func TestEventsAreConfirmedAfterTheyAreRead(t *testing.T) {
 				login.Store("Bob")
 				close(switched)
 			}
+		case "/models":
+			writeModelCatalog(w)
 		case "/token-usage/events":
 			// An events read that overlaps the confirmation is served after the account changed.
 			select {
@@ -767,12 +916,18 @@ func TestPersistentDashboardServesLastStoredDataWithoutDailyRequest(t *testing.T
 
 func TestPersistentDashboardDistinguishesMissingAndEmptySnapshots(t *testing.T) {
 	target := testTarget(t, "Alice", 100, "")
+	wantModels := []upstream.CatalogModel{{ID: "Alice", OwnedBy: "test-provider"}}
 
 	missing := serviceFor(t, target)
 	missing.History = &memoryHistory{}
 	out, found := missing.Dashboard(context.Background(), "lifetime", "Alice")
-	if !found || out.Data.Totals != nil || out.Data.Accounts[0].Totals != nil || len(out.Errors) != 1 || out.Errors[0].Message != "usage has not been synchronized" {
+	if !found || out.Data.Totals != nil || out.Data.Accounts[0].Totals != nil || len(out.Errors) != 1 || out.Errors[0].Message != "usage has not been synchronized" || !slices.Equal(out.Data.SupportedModels, wantModels) {
 		t.Fatalf("missing snapshot: %+v", out)
+	}
+	missing.History = &memoryHistory{loadErr: errors.New("history unavailable")}
+	out, found = missing.Dashboard(context.Background(), "lifetime", "Alice")
+	if !found || out.Data.Totals != nil || len(out.Errors) != 1 || out.Errors[0].Message != "history unavailable" || !slices.Equal(out.Data.SupportedModels, wantModels) {
+		t.Fatalf("unreadable snapshot: %+v", out)
 	}
 
 	empty := serviceFor(t, target)
@@ -813,6 +968,10 @@ func TestConcurrentSyncsShareOneAccountTask(t *testing.T) {
 		target.mu.Unlock()
 		if r.URL.Path == "/usage" {
 			_ = json.NewEncoder(w).Encode(upstream.Usage{Login: "Alice"})
+			return
+		}
+		if r.URL.Path == "/models" {
+			writeModelCatalog(w)
 			return
 		}
 		if r.URL.Path == "/token-usage/daily" {
@@ -912,6 +1071,10 @@ func TestCredentialChangeDoesNotJoinRunningAccountTask(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(upstream.Usage{Login: "Alice"})
 			return
 		}
+		if r.URL.Path == "/models" {
+			writeModelCatalog(w)
+			return
+		}
 		if r.URL.Path != "/token-usage/daily" {
 			http.NotFound(w, r)
 			return
@@ -988,6 +1151,10 @@ func TestDifferentAccountsSyncConcurrently(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(upstream.Usage{Login: login})
 				return
 			}
+			if r.URL.Path == "/models" {
+				writeModelCatalog(w)
+				return
+			}
 			if r.URL.Path == "/token-usage/daily" {
 				n := active.Add(1)
 				defer active.Add(-1)
@@ -1045,6 +1212,10 @@ func TestCanceledWaiterDoesNotCancelSharedAccountTask(t *testing.T) {
 		target.mu.Unlock()
 		if r.URL.Path == "/usage" {
 			_ = json.NewEncoder(w).Encode(upstream.Usage{Login: "Alice"})
+			return
+		}
+		if r.URL.Path == "/models" {
+			writeModelCatalog(w)
 			return
 		}
 		if r.URL.Path == "/token-usage/daily" {
@@ -1110,6 +1281,10 @@ func TestWaitForSyncDrainsAndStopsSharedTasks(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/usage" {
 			_ = json.NewEncoder(w).Encode(upstream.Usage{Login: "Alice"})
+			return
+		}
+		if r.URL.Path == "/models" {
+			writeModelCatalog(w)
 			return
 		}
 		if r.URL.Path == "/token-usage/daily" {
