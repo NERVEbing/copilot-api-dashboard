@@ -194,6 +194,19 @@ type Discoverer struct {
 	SocketExists func() (bool, error)
 }
 
+func isDanglingImageRef(image, imageID string) bool {
+	if image == "" {
+		return false
+	}
+	if strings.HasPrefix(image, "sha256:") {
+		return true
+	}
+	if imageID == "" {
+		return false
+	}
+	return image == imageID || (len(image) >= 12 && strings.HasPrefix(strings.TrimPrefix(imageID, "sha256:"), image))
+}
+
 func (d *Discoverer) Discover(ctx context.Context) ([]Endpoint, []Failure) {
 	lookup := d.LookupEnv
 	if lookup == nil {
@@ -231,7 +244,11 @@ func (d *Discoverer) Discover(ctx context.Context) ([]Endpoint, []Failure) {
 		return Deduplicate(items), append(failures, Failure{"docker", "list", SafeMessage(err)})
 	}
 	for _, c := range containers.Items {
-		if c.Image != d.Image || c.State != "running" {
+		if c.State != "running" {
+			continue
+		}
+		exact := c.Image == d.Image
+		if !exact && !isDanglingImageRef(c.Image, c.ImageID) {
 			continue
 		}
 		name := c.ID
@@ -251,6 +268,9 @@ func (d *Discoverer) Discover(ctx context.Context) ([]Endpoint, []Failure) {
 			continue
 		}
 		if !v.State.Running {
+			continue
+		}
+		if !exact && v.Config.Image != d.Image {
 			continue
 		}
 		name = strings.TrimPrefix(v.Name, "/")

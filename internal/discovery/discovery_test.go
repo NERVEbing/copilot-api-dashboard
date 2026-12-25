@@ -66,10 +66,12 @@ func TestYAML(t *testing.T) {
 }
 
 type fakeDocker struct {
-	listErr    error
-	inspectErr map[string]error
-	seen       []string
-	block      bool
+	items        []container.Summary
+	configImages map[string]string
+	listErr      error
+	inspectErr   map[string]error
+	seen         []string
+	block        bool
 }
 
 func (f *fakeDocker) ContainerList(ctx context.Context, o client.ContainerListOptions) (client.ContainerListResult, error) {
@@ -77,13 +79,16 @@ func (f *fakeDocker) ContainerList(ctx context.Context, o client.ContainerListOp
 		<-ctx.Done()
 		return client.ContainerListResult{}, ctx.Err()
 	}
+	if f.items != nil {
+		return client.ContainerListResult{Items: f.items}, f.listErr
+	}
 	return client.ContainerListResult{Items: []container.Summary{
 		{ID: "ok", Names: []string{"/ok"}, Image: "wanted", State: "running"}, {ID: "bad", Names: []string{"/bad"}, Image: "wanted", State: "running"}, {ID: "wrong-image", Image: "wanted:other", State: "running"}, {ID: "stopped", Image: "wanted", State: "exited"},
 	}}, f.listErr
 }
 func (f *fakeDocker) ContainerInspect(ctx context.Context, id string, o client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
 	f.seen = append(f.seen, id)
-	return client.ContainerInspectResult{Container: container.InspectResponse{Name: "/" + id, State: &container.State{Running: true}, Config: &container.Config{Env: []string{"UNRELATED=ignored", "COPILOT_API_KEY=test-key"}}}}, f.inspectErr[id]
+	return client.ContainerInspectResult{Container: container.InspectResponse{Name: "/" + id, State: &container.State{Running: true}, Config: &container.Config{Image: f.configImages[id], Env: []string{"UNRELATED=ignored", "COPILOT_API_KEY=test-key"}}}}, f.inspectErr[id]
 }
 
 func TestDiscoveryIsolation(t *testing.T) {
@@ -132,5 +137,35 @@ func TestDiscoveryTimeoutAndMissingSocket(t *testing.T) {
 	items, errs = d.Discover(context.Background())
 	if len(items) != 1 || len(errs) != 0 {
 		t.Fatalf("missing socket: %d %+v", len(items), errs)
+	}
+}
+
+func TestDiscoveryMatchesRetaggedDanglingImageByConfigImage(t *testing.T) {
+	f := &fakeDocker{
+		items: []container.Summary{
+			{ID: "dangling-digest", Names: []string{"/copilot-a"}, Image: "sha256:846b5e56697c4c81302ab4b24ef5c3cb5383b1455c692b4ce68527327eef43f6", ImageID: "sha256:846b5e56697c4c81302ab4b24ef5c3cb5383b1455c692b4ce68527327eef43f6", State: "running"},
+			{ID: "dangling-short", Names: []string{"/copilot-b"}, Image: "846b5e56697c", ImageID: "sha256:846b5e56697c4c81302ab4b24ef5c3cb5383b1455c692b4ce68527327eef43f6", State: "running"},
+			{ID: "dangling-other", Names: []string{"/other-app"}, Image: "sha256:1111111111111111111111111111111111111111111111111111111111111111", ImageID: "sha256:1111111111111111111111111111111111111111111111111111111111111111", State: "running"},
+			{ID: "tagged-other", Names: []string{"/caddy"}, Image: "caddy:2-alpine", ImageID: "sha256:2222222222222222222222222222222222222222222222222222222222222222", State: "running"},
+			{ID: "stopped-dangling", Names: []string{"/stopped"}, Image: "sha256:846b5e56697c4c81302ab4b24ef5c3cb5383b1455c692b4ce68527327eef43f6", ImageID: "sha256:846b5e56697c4c81302ab4b24ef5c3cb5383b1455c692b4ce68527327eef43f6", State: "exited"},
+		},
+		configImages: map[string]string{
+			"dangling-digest": "ghcr.nju.edu.cn/caozhiyuan/copilot-api:latest",
+			"dangling-short":  "ghcr.nju.edu.cn/caozhiyuan/copilot-api:latest",
+			"dangling-other":  "redis:latest",
+		},
+	}
+	d := Discoverer{File: filepath.Join(t.TempDir(), "missing.yaml"), Image: "ghcr.nju.edu.cn/caozhiyuan/copilot-api:latest", Timeout: time.Second, Docker: f, SocketExists: func() (bool, error) { return true, nil }}
+	items, errs := d.Discover(context.Background())
+	if len(errs) != 0 || len(items) != 2 {
+		t.Fatalf("items=%+v errs=%+v", items, errs)
+	}
+	if items[0].Name != "dangling-digest" || items[1].Name != "dangling-short" {
+		t.Fatalf("unexpected discovered endpoints: %+v", items)
+	}
+	for _, id := range f.seen {
+		if id == "tagged-other" || id == "stopped-dangling" {
+			t.Fatalf("inspected non-candidate container: %s", id)
+		}
 	}
 }
