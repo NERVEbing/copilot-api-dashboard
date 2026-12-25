@@ -15,7 +15,7 @@ const timeZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
 const themeKey = "copilot-api-dashboard:theme";
 const themeNames = { auto: "Auto", light: "Light", dark: "Dark" };
 const themes = Object.keys(themeNames);
-const state = { account: "", period: defaultPeriod, page: 1, totalPages: 1, dashboardErrors: [], eventErrors: [], showAccountNames: false, supportedModelsOpen: false, supportedModelsQuery: "" };
+const state = { account: "", period: defaultPeriod, page: 1, totalPages: 1, dashboardErrors: [], eventErrors: [], showAccountNames: false, supportedModelsOpen: true, supportedModelsQuery: "" };
 let dashboardController;
 let eventsController;
 let refreshID = 0;
@@ -455,7 +455,7 @@ function renderDashboard(data) {
   const normalizedAccount = state.account.toLowerCase();
   if (normalizedAccount !== lastSupportedModelsAccount) {
     lastSupportedModelsAccount = normalizedAccount;
-    state.supportedModelsOpen = false;
+    state.supportedModelsOpen = true;
     state.supportedModelsQuery = "";
     $("supported-models-filter").value = "";
   }

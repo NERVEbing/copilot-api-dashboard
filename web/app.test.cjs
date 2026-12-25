@@ -691,15 +691,20 @@ test("account URLs adopt the canonical login so in-page links do not reload", as
   assert.deepEqual(element("account").options.map((option) => option.value), ["", "account-a"]);
 });
 
-test("supported models are collapsed for a single account and hidden for all accounts", async () => {
+test("supported models are expanded by default for a single account and hidden for all accounts", async () => {
   assert.match(indexHTML, /id="supported-models-section"[^>]+ hidden>/);
-  assert.match(indexHTML, /id="supported-models-toggle"[^>]+aria-expanded="false" aria-controls="supported-models-body"/);
+  assert.match(indexHTML, /id="supported-models-toggle"[^>]+aria-expanded="true" aria-controls="supported-models-body">Hide<\/button>/);
+  assert.match(indexHTML, /<div id="supported-models-body">/);
   const { fetch } = controllableFetch(["Alice"], [{ id: "model-a" }]);
   const { element, run } = app("http://localhost/?account=Alice", fetch);
   await new Promise(setImmediate);
   const toggle = element("supported-models-toggle"), body = element("supported-models-body");
   assert.equal(element("supported-models-section").hidden, false);
   assert.equal(element("supported-models-count").textContent, "1 model");
+  assert.equal(body.hidden, false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(toggle.textContent, "Hide");
+  toggle.dispatch("click");
   assert.equal(body.hidden, true);
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
   assert.equal(toggle.textContent, "Show");
@@ -707,9 +712,6 @@ test("supported models are collapsed for a single account and hidden for all acc
   assert.equal(body.hidden, false);
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
   assert.equal(toggle.textContent, "Hide");
-  toggle.dispatch("click");
-  assert.equal(body.hidden, true);
-  assert.equal(toggle.getAttribute("aria-expanded"), "false");
   element("account").value = "";
   element("account").dispatch("change");
   await new Promise(setImmediate);
@@ -717,17 +719,18 @@ test("supported models are collapsed for a single account and hidden for all acc
   assert.equal(run("currentSupportedModels"), null);
 });
 
-test("supported models keep the open state and filter for the same account", async () => {
+test("supported models keep the collapsed state and filter for the same account", async () => {
   const models = [{ id: "model-a" }, { id: "model-b" }];
   const { fetch } = controllableFetch(["Alice"], models);
   const { element, location, popstate } = app("http://localhost/?account=Alice", fetch);
   await new Promise(setImmediate);
-  element("supported-models-toggle").dispatch("click");
   const filter = element("supported-models-filter");
   filter.value = "MoDeL-A";
   filter.dispatch("input");
+  element("supported-models-toggle").dispatch("click");
   const assertPreserved = () => {
-    assert.equal(element("supported-models-body").hidden, false);
+    assert.equal(element("supported-models-body").hidden, true);
+    assert.equal(element("supported-models-toggle").getAttribute("aria-expanded"), "false");
     assert.equal(filter.value, "MoDeL-A");
     assert.equal(element("supported-models-count").textContent, "2 models");
     assert.equal(element("supported-models-match").textContent, "Showing 1 of 2");
@@ -747,31 +750,32 @@ test("supported models keep the open state and filter for the same account", asy
   assertPreserved();
 });
 
-test("supported models reset the open state and filter when navigation changes the account", async () => {
+test("supported models reset the toggle state and filter when navigation changes the account", async () => {
   const { fetch } = controllableFetch(["Alice", "Bob"], [{ id: "model-a" }, { id: "model-b" }]);
   const { element, location, popstate } = app("http://localhost/?account=Alice", fetch);
   await new Promise(setImmediate);
   const filter = element("supported-models-filter"), toggle = element("supported-models-toggle");
-  const openAndFilter = () => {
-    toggle.dispatch("click");
+  const collapseAndFilter = () => {
     filter.value = "model-a";
     filter.dispatch("input");
-    assert.equal(element("supported-models-body").hidden, false);
+    toggle.dispatch("click");
+    assert.equal(element("supported-models-body").hidden, true);
     assert.equal(element("supported-models-match").textContent, "Showing 1 of 2");
   };
   const assertReset = () => {
-    assert.equal(element("supported-models-body").hidden, true);
-    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(element("supported-models-body").hidden, false);
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(toggle.textContent, "Hide");
     assert.equal(filter.value, "");
     assert.equal(element("supported-models-match").textContent, "");
     assert.match(element("supported-models").innerHTML, /model-b/);
   };
-  openAndFilter();
+  collapseAndFilter();
   element("account").value = "Bob";
   element("account").dispatch("change");
   await new Promise(setImmediate);
   assertReset();
-  openAndFilter();
+  collapseAndFilter();
   location.search = "?account=Alice";
   popstate();
   await new Promise(setImmediate);
